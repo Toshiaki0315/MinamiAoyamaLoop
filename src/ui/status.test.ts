@@ -28,6 +28,14 @@ describe("renderStatus", () => {
     expect(bar.style.width).toBe("80%");
   });
 
+  it("labels exits as movable directions, not as the goal", () => {
+    const root = document.createElement("div");
+    renderStatus(root, sampleView());
+    const label = root.querySelector("[data-field=exits]")?.previousElementSibling;
+    expect(label?.textContent).toBe("進める方角");
+    expect(root.textContent).not.toContain("出口");
+  });
+
   it("lists inventory with descriptions as tooltips", () => {
     const root = document.createElement("div");
     renderStatus(root, sampleView());

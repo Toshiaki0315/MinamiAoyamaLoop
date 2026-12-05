@@ -62,7 +62,7 @@ export function renderStatus(root: HTMLElement, view: GameView): void {
   location.append(
     el("h2", "status__heading", "現在地"),
     field("location", view.location, "status__location"),
-    row("出口", field("exits", view.exits.length ? view.exits.join("・") : "なし")),
+    row("進める方角", field("exits", view.exits.length ? view.exits.join("・") : "なし")),
   );
   const meta = el("section", "status__section status__meta");
   meta.append(
