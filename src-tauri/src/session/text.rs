@@ -1,0 +1,314 @@
+//! Deterministic Japanese text for events. Used as facts fed to the LLM, as
+//! the fallback narration, and for system notices.
+
+use crate::game::engine::GameEvent;
+use crate::game::model::*;
+
+pub const HELP_TEXT: &str = "自由な日本語で行動を入力できます。例:「北へ行く」「机を調べる」「鍵を取る」「鍵を扉に使う」「持ち物」「まわりを見る」。\
+移動・調べる・取る・使うは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
+
+/// Factual description of the current room.
+pub fn room_facts(world: &GameWorld) -> Vec<String> {
+    let room = world.current_room();
+    let mut facts = vec![format!("現在地は「{}」。{}", room.name, room.description)];
+    let features: Vec<String> = room.features.iter().map(|f| f.name.clone()).collect();
+    if !features.is_empty() {
+        facts.push(format!("ここには{}がある。", join_names(&features)));
+    }
+    let items: Vec<String> = room.items.iter().map(|i| world.item_name(i)).collect();
+    if !items.is_empty() {
+        facts.push(format!("床には{}が落ちている。", join_names(&items)));
+    }
+    let exits: Vec<String> = room.exits.keys().map(|d| d.label().to_string()).collect();
+    facts.push(format!("進める方角: {}。", join_names(&exits)));
+    facts
+}
+
+/// Factual sentences describing what the events mean.
+pub fn fact_lines(world: &GameWorld, events: &[GameEvent]) -> Vec<String> {
+    events.iter().flat_map(|e| event_lines(world, e)).collect()
+}
+
+fn feature_name(world: &GameWorld, id: &str) -> String {
+    world
+        .rooms
+        .iter()
+        .flat_map(|r| &r.features)
+        .find(|f| f.id == id)
+        .map(|f| f.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn feature_description(world: &GameWorld, id: &str) -> String {
+    world
+        .rooms
+        .iter()
+        .flat_map(|r| &r.features)
+        .find(|f| f.id == id)
+        .map(|f| f.description.clone())
+        .unwrap_or_default()
+}
+
+fn item_names(world: &GameWorld, ids: &[ItemId]) -> String {
+    join_names(&ids.iter().map(|i| world.item_name(i)).collect::<Vec<_>>())
+}
+
+fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
+    let line = match event {
+        GameEvent::Looked => return room_facts(world),
+        GameEvent::Moved { direction, .. } => {
+            let mut lines = vec![format!("{}へ移動した。", direction.label())];
+            lines.extend(room_facts(world));
+            return lines;
+        }
+        GameEvent::NoExit { direction: Some(d) } => format!("{}には進めない。", d.label()),
+        GameEvent::NoExit { direction: None } => "どちらへ進むのか分からない。".to_string(),
+        GameEvent::InspectedFeature { feature } => {
+            format!("{}を調べた。{}", feature_name(world, feature), feature_description(world, feature))
+        }
+        GameEvent::InspectedItem { item } => {
+            let description = world.item(item).map(|i| i.description.clone()).unwrap_or_default();
+            format!("{}を調べた。{}", world.item_name(item), description)
+        }
+        GameEvent::Opened { feature, with, revealed } => opened_line(world, feature, with, revealed),
+        GameEvent::AlreadyOpened { feature } => {
+            format!("{}はもう開いている。これ以上は何もない。", feature_name(world, feature))
+        }
+        GameEvent::Locked { feature } => format!(
+            "{}は開かない。{}何かが必要なようだ。",
+            feature_name(world, feature),
+            feature_description(world, feature)
+        ),
+        GameEvent::Taken { item } => format!("{}を手に取った。", world.item_name(item)),
+        GameEvent::AlreadyHeld { item } => format!("{}はもう持っている。", world.item_name(item)),
+        GameEvent::CannotTake { feature } => format!("{}は持ち運べない。", feature_name(world, feature)),
+        GameEvent::NotFound { target: Some(t) } => format!("ここに「{t}」は見当たらない。"),
+        GameEvent::NotFound { target: None } => "何を対象にするのか分からない。".to_string(),
+        GameEvent::NotHeld { item } => format!("「{item}」は持っていない。"),
+        GameEvent::NothingHappened { item, target } => nothing_line(world, item, target),
+        GameEvent::Escaped { feature } => format!(
+            "{}が開き、朝の光が差し込んだ。ついにループから抜け出した。",
+            feature_name(world, feature)
+        ),
+        GameEvent::Died { cause } => cause.clone(),
+        GameEvent::OutOfTurns => {
+            "時計の針が一周し、景色がぐにゃりと歪む。気がつけば、また同じ夜の始まりに立っていた。".to_string()
+        }
+        GameEvent::ShowInventory => inventory_line(world),
+        GameEvent::ShowHelp => HELP_TEXT.to_string(),
+        GameEvent::NotUnderstood => {
+            "その言葉はうまく理解できなかった。「調べる」「取る」「使う」「北へ行く」などと入力してみよう。".to_string()
+        }
+        GameEvent::GameAlreadyOver => "このループは終わった。新しいゲームを始めよう。".to_string(),
+    };
+    vec![line]
+}
+
+fn opened_line(world: &GameWorld, feature: &str, with: &Option<ItemId>, revealed: &[ItemId]) -> String {
+    let name = feature_name(world, feature);
+    let action = match with {
+        Some(tool) => format!("{}を使って{}を開けた。", world.item_name(tool), name),
+        None => format!("{name}を開けた。"),
+    };
+    if revealed.is_empty() {
+        return format!("{action}中は空だった。");
+    }
+    format!("{action}中から{}が出てきた。", item_names(world, revealed))
+}
+
+fn nothing_line(world: &GameWorld, item: &Option<ItemId>, target: &Option<FeatureId>) -> String {
+    match (item, target) {
+        (Some(i), Some(t)) => format!(
+            "{}を{}に使ってみたが、何も起こらなかった。",
+            world.item_name(i),
+            feature_name(world, t)
+        ),
+        (Some(i), None) => format!("{}を使ってみたが、ここでは何も起こらない。", world.item_name(i)),
+        (None, Some(t)) => format!("{}に触れてみたが、何も起こらなかった。", feature_name(world, t)),
+        (None, None) => "何も起こらなかった。".to_string(),
+    }
+}
+
+fn inventory_line(world: &GameWorld) -> String {
+    if world.player.inventory.is_empty() {
+        return "何も持っていない。".to_string();
+    }
+    format!("持ち物: {}", item_names(world, &world.player.inventory))
+}
+
+/// Short system notices (item get, turn count, game end).
+pub fn system_notices(world: &GameWorld, events: &[GameEvent], consumed_turn: bool) -> Vec<String> {
+    let mut notices: Vec<String> = events.iter().filter_map(|e| event_notice(world, e)).collect();
+    if consumed_turn && !world.status.is_over() {
+        notices.push(format!("残り {} ターン", world.player.turns_left));
+    }
+    if let Some(ending) = ending_notice(world, events) {
+        notices.push(ending);
+    }
+    notices
+}
+
+fn event_notice(world: &GameWorld, event: &GameEvent) -> Option<String> {
+    match event {
+        GameEvent::Taken { item } => Some(format!("【{}】を手に入れた。", world.item_name(item))),
+        GameEvent::Opened { feature, revealed, .. } if !revealed.is_empty() => Some(format!(
+            "{}の中から{}が見つかった。",
+            feature_name(world, feature),
+            revealed.iter().map(|i| format!("【{}】", world.item_name(i))).collect::<String>()
+        )),
+        _ => None,
+    }
+}
+
+fn ending_notice(world: &GameWorld, events: &[GameEvent]) -> Option<String> {
+    let ended_now = events
+        .iter()
+        .any(|e| matches!(e, GameEvent::Escaped { .. } | GameEvent::Died { .. } | GameEvent::OutOfTurns));
+    if !ended_now {
+        return None;
+    }
+    let turns = world.player.turns_taken;
+    match &world.status {
+        GameStatus::Escaped => Some(format!("★ 脱出成功！ {turns} ターンでループを抜け出した。")),
+        GameStatus::Dead { .. } => Some(format!("✖ GAME OVER — {turns} ターン目に力尽きた。")),
+        GameStatus::OutOfTurns => Some("✖ GAME OVER — ターン切れ。夜がまた繰り返される。".to_string()),
+        GameStatus::Playing => None,
+    }
+}
+
+/// Joins names with the Japanese list separator.
+pub fn join_names(names: &[String]) -> String {
+    names.join("、")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::solver::fixtures::*;
+
+    fn test_world() -> GameWorld {
+        let mut rooms = corridor(&["喫茶店", "屋上"]);
+        rooms[0].features.push(container("desk", "机", &["memo"], None));
+        rooms[0].features.push(container("safe", "金庫", &["key"], Some("memo")));
+        rooms[0].items.push("photo".into());
+        rooms[1].features.push(exit("key"));
+        world(rooms, vec![item("key", "鍵"), item("memo", "メモ"), item("photo", "写真")], 10)
+    }
+
+    #[test]
+    fn room_facts_list_features_items_and_exits() {
+        let w = test_world();
+        let facts = room_facts(&w).join("\n");
+        assert!(facts.contains("喫茶店"));
+        assert!(facts.contains("机"));
+        assert!(facts.contains("金庫"));
+        assert!(facts.contains("写真"));
+        assert!(facts.contains("東"));
+        assert!(!facts.contains("西"));
+    }
+
+    #[test]
+    fn moved_includes_destination_facts() {
+        let mut w = test_world();
+        w.player.location = 1;
+        let lines = fact_lines(&w, &[GameEvent::Moved { direction: Direction::East, to: 1 }]).join("\n");
+        assert!(lines.contains("東"));
+        assert!(lines.contains("屋上"));
+        assert!(lines.contains("扉"));
+    }
+
+    #[test]
+    fn opened_names_revealed_items() {
+        let w = test_world();
+        let lines = fact_lines(
+            &w,
+            &[GameEvent::Opened { feature: "safe".into(), with: Some("memo".into()), revealed: vec!["key".into()] }],
+        )
+        .join("");
+        assert!(lines.contains("メモ"));
+        assert!(lines.contains("金庫"));
+        assert!(lines.contains("鍵"));
+        let empty = fact_lines(&w, &[GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec![] }]).join("");
+        assert!(empty.contains("空"));
+    }
+
+    #[test]
+    fn every_event_has_text() {
+        let w = test_world();
+        let events = vec![
+            GameEvent::Looked,
+            GameEvent::NoExit { direction: Some(Direction::North) },
+            GameEvent::NoExit { direction: None },
+            GameEvent::InspectedFeature { feature: "desk".into() },
+            GameEvent::InspectedItem { item: "photo".into() },
+            GameEvent::AlreadyOpened { feature: "desk".into() },
+            GameEvent::Locked { feature: "safe".into() },
+            GameEvent::Taken { item: "photo".into() },
+            GameEvent::AlreadyHeld { item: "photo".into() },
+            GameEvent::CannotTake { feature: "desk".into() },
+            GameEvent::NotFound { target: Some("象".into()) },
+            GameEvent::NotFound { target: None },
+            GameEvent::NotHeld { item: "鍵".into() },
+            GameEvent::NothingHappened { item: Some("photo".into()), target: Some("desk".into()) },
+            GameEvent::NothingHappened { item: Some("photo".into()), target: None },
+            GameEvent::NothingHappened { item: None, target: Some("desk".into()) },
+            GameEvent::Escaped { feature: "door".into() },
+            GameEvent::Died { cause: "床が抜けた。".into() },
+            GameEvent::OutOfTurns,
+            GameEvent::ShowInventory,
+            GameEvent::ShowHelp,
+            GameEvent::NotUnderstood,
+            GameEvent::GameAlreadyOver,
+        ];
+        for e in &events {
+            let lines = fact_lines(&w, std::slice::from_ref(e));
+            assert!(!lines.is_empty() && lines.iter().all(|l| !l.is_empty()), "{e:?}");
+        }
+        assert!(fact_lines(&w, &[GameEvent::NotFound { target: Some("象".into()) }])[0].contains("象"));
+        assert!(fact_lines(&w, &[GameEvent::Died { cause: "床が抜けた。".into() }])[0].contains("床が抜けた"));
+    }
+
+    #[test]
+    fn inventory_text() {
+        let mut w = test_world();
+        assert!(fact_lines(&w, &[GameEvent::ShowInventory])[0].contains("何も持っていない"));
+        w.player.inventory = vec!["memo".into(), "photo".into()];
+        assert!(fact_lines(&w, &[GameEvent::ShowInventory])[0].contains("メモ、写真"));
+    }
+
+    #[test]
+    fn notices_for_items_and_turns() {
+        let mut w = test_world();
+        w.player.turns_left = 3;
+        let notices = system_notices(&w, &[GameEvent::Taken { item: "memo".into() }], true);
+        assert_eq!(notices, vec!["【メモ】を手に入れた。".to_string(), "残り 3 ターン".to_string()]);
+        assert!(system_notices(&w, &[GameEvent::Looked], false).is_empty());
+    }
+
+    #[test]
+    fn notices_for_endings() {
+        let mut w = test_world();
+        w.status = GameStatus::Escaped;
+        w.player.turns_left = 4;
+        w.player.turns_taken = 6;
+        let n = system_notices(&w, &[GameEvent::Escaped { feature: "door".into() }], true);
+        assert!(n.iter().any(|s| s.contains("脱出成功") && s.contains("6")));
+        w.status = GameStatus::OutOfTurns;
+        let n = system_notices(&w, &[GameEvent::OutOfTurns], true);
+        assert!(n.iter().any(|s| s.contains("GAME OVER")));
+        w.status = GameStatus::Dead { cause: "x".into() };
+        let n = system_notices(&w, &[GameEvent::Died { cause: "x".into() }], true);
+        assert!(n.iter().any(|s| s.contains("GAME OVER")));
+    }
+
+    #[test]
+    fn opened_notice_and_revealed_items() {
+        let w = test_world();
+        let n = system_notices(
+            &w,
+            &[GameEvent::Opened { feature: "safe".into(), with: Some("memo".into()), revealed: vec!["key".into()] }],
+            true,
+        );
+        assert_eq!(n[0], "金庫の中から【鍵】が見つかった。");
+    }
+}

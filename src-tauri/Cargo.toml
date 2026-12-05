@@ -1,0 +1,18 @@
+[package]
+name = "minami-aoyama-loop"
+version = "0.1.0"
+description = "Minami-Aoyama Loop - a roguelike text adventure powered by on-device LLM"
+edition = "2021"
+
+[lib]
+name = "minami_aoyama_loop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

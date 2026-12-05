@@ -1,0 +1,286 @@
+//! Game session: ties the engine, the LLM interpreter and the narrator together.
+
+pub mod interpreter;
+pub mod narrator;
+pub mod text;
+
+use crate::game::engine;
+use crate::game::generator::generate;
+use crate::game::model::{GameStatus, GameWorld};
+use crate::llm::LlmClient;
+use interpreter::{interpret, interpret_offline, Interpretation};
+use serde::Serialize;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageKind {
+    /// Game master narration.
+    Gm,
+    /// Short mechanical notices (item get, turns left, ...).
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatMessage {
+    pub kind: MessageKind,
+    pub text: String,
+}
+
+impl ChatMessage {
+    pub fn gm(text: impl Into<String>) -> Self {
+        Self { kind: MessageKind::Gm, text: text.into() }
+    }
+
+    pub fn system(text: impl Into<String>) -> Self {
+        Self { kind: MessageKind::System, text: text.into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+/// Snapshot of the state the GUI shows in its side panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameView {
+    pub seed: u64,
+    pub tone: String,
+    pub location: String,
+    pub exits: Vec<String>,
+    pub turns_left: u32,
+    pub turns_taken: u32,
+    pub max_turns: u32,
+    pub inventory: Vec<ItemView>,
+    pub status: GameStatus,
+    pub llm_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TurnResponse {
+    pub messages: Vec<ChatMessage>,
+    pub state: GameView,
+}
+
+pub struct GameSession {
+    world: GameWorld,
+    llm: Arc<dyn LlmClient>,
+    llm_enabled: bool,
+}
+
+impl GameSession {
+    pub fn new(seed: u64, llm: Arc<dyn LlmClient>) -> Self {
+        Self::from_world(generate(seed), llm)
+    }
+
+    pub fn from_world(world: GameWorld, llm: Arc<dyn LlmClient>) -> Self {
+        Self { world, llm, llm_enabled: true }
+    }
+
+    pub fn world(&self) -> &GameWorld {
+        &self.world
+    }
+
+    /// Opening messages for the run.
+    pub fn start(&mut self) -> TurnResponse {
+        let intro = narrator::narrate_intro(self.active_llm(), &self.world);
+        let goal = format!(
+            "新しいループが始まった（トーン: {}）。{} ターン以内に出口を見つけて脱出せよ。「ヘルプ」で操作説明。",
+            self.world.tone.label(),
+            self.world.max_turns
+        );
+        self.respond(vec![ChatMessage::gm(intro), ChatMessage::system(goal)])
+    }
+
+    /// Handles one line of player input.
+    pub fn submit(&mut self, input: &str) -> TurnResponse {
+        let input = input.trim();
+        if input.is_empty() {
+            return self.respond(vec![ChatMessage::system("コマンドを入力してください。")]);
+        }
+        let mut messages = Vec::new();
+        let command = self.interpret(input, &mut messages);
+        let was_over = self.world.status.is_over();
+        let result = engine::apply(&mut self.world, &command);
+        let narration = narrator::narrate_turn(self.active_llm(), &self.world, input, &result.events);
+        messages.push(ChatMessage::gm(narration));
+        messages.extend(
+            text::system_notices(&self.world, &result.events, result.consumed_turn)
+                .into_iter()
+                .map(ChatMessage::system),
+        );
+        if !was_over && self.world.status.is_over() {
+            messages.push(ChatMessage::gm(narrator::narrate_ending(self.active_llm(), &self.world)));
+        }
+        self.respond(messages)
+    }
+
+    pub fn view(&self) -> GameView {
+        let world = &self.world;
+        let room = world.current_room();
+        GameView {
+            seed: world.seed,
+            tone: world.tone.label().to_string(),
+            location: room.name.clone(),
+            exits: room.exits.keys().map(|d| d.label().to_string()).collect(),
+            turns_left: world.player.turns_left,
+            turns_taken: world.player.turns_taken,
+            max_turns: world.max_turns,
+            inventory: world
+                .player
+                .inventory
+                .iter()
+                .filter_map(|id| world.item(id))
+                .map(|i| ItemView { id: i.id.clone(), name: i.name.clone(), description: i.description.clone() })
+                .collect(),
+            status: world.status.clone(),
+            llm_enabled: self.llm_enabled,
+        }
+    }
+
+    fn active_llm(&self) -> Option<&dyn LlmClient> {
+        self.llm_enabled.then_some(self.llm.as_ref())
+    }
+
+    fn interpret(&mut self, input: &str, messages: &mut Vec<ChatMessage>) -> crate::game::command::Command {
+        let Some(llm) = self.active_llm() else {
+            return interpret_offline(&self.world, input);
+        };
+        match interpret(llm, &self.world, input) {
+            Interpretation::Llm(command) | Interpretation::Fallback(command) => command,
+            Interpretation::Unavailable { command, reason } => {
+                self.llm_enabled = false;
+                messages.push(ChatMessage::system(format!(
+                    "fm が利用できないため、簡易モード（キーワード解析・定型文）で続行します。（{reason}）"
+                )));
+                command
+            }
+        }
+    }
+
+    fn respond(&self, messages: Vec<ChatMessage>) -> TurnResponse {
+        TurnResponse { messages, state: self.view() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::model::Tone;
+    use crate::game::solver::fixtures::*;
+    use crate::llm::mock::MockLlmClient;
+    use crate::llm::LlmError;
+
+    fn test_world() -> GameWorld {
+        let mut rooms = corridor(&["喫茶店", "屋上"]);
+        rooms[0].features.push(container("desk", "机", &["key"], None));
+        rooms[1].features.push(exit("key"));
+        let mut w = world(rooms, vec![item("key", "鍵")], 10);
+        w.tone = Tone::Hardboiled;
+        w
+    }
+
+    fn session(mock: &Arc<MockLlmClient>) -> GameSession {
+        GameSession::from_world(test_world(), mock.clone())
+    }
+
+    fn texts(r: &TurnResponse, kind: MessageKind) -> Vec<String> {
+        r.messages.iter().filter(|m| m.kind == kind).map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn new_generates_world_from_seed() {
+        let mock = Arc::new(MockLlmClient::new());
+        let s = GameSession::new(42, mock);
+        assert_eq!(s.world(), &generate(42));
+    }
+
+    #[test]
+    fn view_reflects_world() {
+        let mock = Arc::new(MockLlmClient::new());
+        let mut s = session(&mock);
+        s.world.player.inventory.push("key".into());
+        let v = s.view();
+        assert_eq!(v.location, "喫茶店");
+        assert_eq!(v.exits, vec!["東".to_string()]);
+        assert_eq!((v.turns_left, v.turns_taken, v.max_turns), (10, 0, 10));
+        assert_eq!(v.inventory, vec![ItemView { id: "key".into(), name: "鍵".into(), description: "鍵だ。".into() }]);
+        assert_eq!(v.status, GameStatus::Playing);
+        assert_eq!(v.tone, "ハードボイルド");
+        assert!(v.llm_enabled);
+    }
+
+    #[test]
+    fn start_narrates_intro_and_goal() {
+        let mock = Arc::new(MockLlmClient::with_responses(["また、あの夜だ。"]));
+        let r = session(&mock).start();
+        assert_eq!(texts(&r, MessageKind::Gm), vec!["また、あの夜だ。".to_string()]);
+        let system = texts(&r, MessageKind::System).join("\n");
+        assert!(system.contains("10 ターン"));
+        assert!(system.contains("ハードボイルド"));
+    }
+
+    #[test]
+    fn submit_runs_llm_command_and_narration() {
+        let mock = Arc::new(MockLlmClient::with_responses([
+            r#"{"action":"move","target":"east"}"#,
+            "冷たい風が頬を打つ。屋上だ。",
+        ]));
+        let mut s = session(&mock);
+        let r = s.submit("東へ");
+        assert_eq!(texts(&r, MessageKind::Gm), vec!["冷たい風が頬を打つ。屋上だ。".to_string()]);
+        assert_eq!(texts(&r, MessageKind::System), vec!["残り 9 ターン".to_string()]);
+        assert_eq!(r.state.location, "屋上");
+        assert_eq!(mock.requests().len(), 2);
+    }
+
+    #[test]
+    fn unavailable_llm_switches_to_offline_mode_once() {
+        let mock = Arc::new(MockLlmClient::new());
+        mock.push_error(LlmError::Unavailable("no fm".into()));
+        let mut s = session(&mock);
+        let r = s.submit("東へ行く");
+        assert_eq!(r.state.location, "屋上");
+        assert!(!r.state.llm_enabled);
+        let system = texts(&r, MessageKind::System);
+        assert!(system[0].contains("簡易モード") && system[0].contains("no fm"), "{system:?}");
+        // Narration falls back to facts without asking the LLM again.
+        assert!(texts(&r, MessageKind::Gm)[0].contains("屋上"));
+        assert_eq!(mock.requests().len(), 1);
+        let r = s.submit("西へ行く");
+        assert_eq!(r.state.location, "喫茶店");
+        assert_eq!(mock.requests().len(), 1);
+        assert!(!texts(&r, MessageKind::System).iter().any(|t| t.contains("簡易モード")));
+    }
+
+    #[test]
+    fn empty_input_is_ignored() {
+        let mock = Arc::new(MockLlmClient::new());
+        let mut s = session(&mock);
+        let r = s.submit("   ");
+        assert_eq!(r.messages, vec![ChatMessage::system("コマンドを入力してください。")]);
+        assert!(mock.requests().is_empty());
+    }
+
+    #[test]
+    fn ending_adds_summary_and_notice() {
+        let mock = Arc::new(MockLlmClient::new());
+        mock.push_error(LlmError::Unavailable("off".into()));
+        let mut s = session(&mock);
+        for input in ["机を調べる", "鍵を取る", "東へ行く"] {
+            s.submit(input);
+        }
+        let r = s.submit("鍵を扉に使う");
+        assert_eq!(r.state.status, GameStatus::Escaped);
+        let gm = texts(&r, MessageKind::Gm);
+        assert_eq!(gm.len(), 2, "turn narration + ending summary: {gm:?}");
+        assert!(texts(&r, MessageKind::System).iter().any(|t| t.contains("脱出成功")));
+        let after = s.submit("北へ行く");
+        assert!(texts(&after, MessageKind::Gm)[0].contains("新しいゲーム"));
+    }
+}

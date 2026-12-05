@@ -1,0 +1,311 @@
+//! World data structures: rooms, items, features, player state.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub type RoomId = usize;
+pub type ItemId = String;
+pub type FeatureId = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    North,
+    East,
+    South,
+    West,
+}
+
+impl Direction {
+    pub const ALL: [Direction; 4] =
+        [Direction::North, Direction::East, Direction::South, Direction::West];
+
+    pub fn opposite(self) -> Direction {
+        match self {
+            Direction::North => Direction::South,
+            Direction::East => Direction::West,
+            Direction::South => Direction::North,
+            Direction::West => Direction::East,
+        }
+    }
+
+    /// Grid offset `(dx, dy)`; north is negative y.
+    pub fn delta(self) -> (i32, i32) {
+        match self {
+            Direction::North => (0, -1),
+            Direction::East => (1, 0),
+            Direction::South => (0, 1),
+            Direction::West => (-1, 0),
+        }
+    }
+
+    /// Stable English key used in commands ("north").
+    pub fn key(self) -> &'static str {
+        match self {
+            Direction::North => "north",
+            Direction::East => "east",
+            Direction::South => "south",
+            Direction::West => "west",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Direction::North => "北",
+            Direction::East => "東",
+            Direction::South => "南",
+            Direction::West => "西",
+        }
+    }
+
+    /// Parses English or Japanese direction words ("north", "n", "北", "きた").
+    pub fn parse(text: &str) -> Option<Direction> {
+        match normalize(text).as_str() {
+            "north" | "n" | "北" | "きた" => Some(Direction::North),
+            "east" | "e" | "東" | "ひがし" => Some(Direction::East),
+            "south" | "s" | "南" | "みなみ" => Some(Direction::South),
+            "west" | "w" | "西" | "にし" => Some(Direction::West),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub id: ItemId,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FeatureKind {
+    /// Holds items. Locked containers open when `required_item` is used on them.
+    Container { contents: Vec<ItemId>, required_item: Option<ItemId>, opened: bool },
+    /// The way out. Using `required_item` on it wins the game.
+    Exit { required_item: ItemId },
+    /// Touching it ends the game.
+    Trap { cause: String },
+    /// Pure flavour.
+    Scenery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Feature {
+    pub id: FeatureId,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub kind: FeatureKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Room {
+    pub id: RoomId,
+    pub name: String,
+    pub description: String,
+    pub position: (i32, i32),
+    pub exits: BTreeMap<Direction, RoomId>,
+    pub items: Vec<ItemId>,
+    pub features: Vec<Feature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlayerState {
+    pub location: RoomId,
+    pub inventory: Vec<ItemId>,
+    pub turns_left: u32,
+    pub turns_taken: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum GameStatus {
+    Playing,
+    Escaped,
+    Dead { cause: String },
+    OutOfTurns,
+}
+
+impl GameStatus {
+    pub fn is_over(&self) -> bool {
+        !matches!(self, GameStatus::Playing)
+    }
+}
+
+/// Narrative flavour, chosen per run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tone {
+    Hardboiled,
+    SciFi,
+    Comedy,
+    Horror,
+}
+
+impl Tone {
+    pub const ALL: [Tone; 4] = [Tone::Hardboiled, Tone::SciFi, Tone::Comedy, Tone::Horror];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tone::Hardboiled => "ハードボイルド",
+            Tone::SciFi => "SF",
+            Tone::Comedy => "コメディ",
+            Tone::Horror => "ホラー",
+        }
+    }
+
+    pub fn style_instructions(self) -> &'static str {
+        match self {
+            Tone::Hardboiled => "乾いた一人称のハードボイルド探偵小説の文体で、短く切れのある文を使う。",
+            Tone::SciFi => "近未来SFの文体で、ネオンや電子機器の比喩を交える。",
+            Tone::Comedy => "軽妙なコメディ調で、少しとぼけたツッコミを入れる。",
+            Tone::Horror => "静かに不安を煽るホラー調で、音や気配を強調する。",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GameWorld {
+    pub seed: u64,
+    pub tone: Tone,
+    pub rooms: Vec<Room>,
+    pub items: BTreeMap<ItemId, Item>,
+    pub player: PlayerState,
+    pub max_turns: u32,
+    pub status: GameStatus,
+}
+
+impl GameWorld {
+    pub fn current_room(&self) -> &Room {
+        &self.rooms[self.player.location]
+    }
+
+    pub fn current_room_mut(&mut self) -> &mut Room {
+        let location = self.player.location;
+        &mut self.rooms[location]
+    }
+
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.items.get(id)
+    }
+
+    pub fn item_name(&self, id: &str) -> String {
+        self.item(id).map(|i| i.name.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn has_item(&self, id: &str) -> bool {
+        self.player.inventory.iter().any(|i| i == id)
+    }
+}
+
+/// Normalises user text for matching: trims, lowercases, converts katakana to
+/// hiragana and drops whitespace.
+pub fn normalize(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .map(katakana_to_hiragana)
+        .collect()
+}
+
+fn katakana_to_hiragana(c: char) -> char {
+    match c {
+        '\u{30A1}'..='\u{30F6}' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// True when `query` names the thing called `name` / `aliases` / `id`.
+pub fn names_match(query: &str, id: &str, name: &str, aliases: &[String]) -> bool {
+    let query = normalize(query);
+    if query.is_empty() {
+        return false;
+    }
+    std::iter::once(id)
+        .chain(std::iter::once(name))
+        .chain(aliases.iter().map(String::as_str))
+        .any(|candidate| normalize(candidate) == query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opposite_directions() {
+        for d in Direction::ALL {
+            assert_eq!(d.opposite().opposite(), d);
+            let (dx, dy) = d.delta();
+            let (ox, oy) = d.opposite().delta();
+            assert_eq!((dx + ox, dy + oy), (0, 0));
+        }
+        assert_eq!(Direction::North.opposite(), Direction::South);
+        assert_eq!(Direction::East.opposite(), Direction::West);
+    }
+
+    #[test]
+    fn north_is_up() {
+        assert_eq!(Direction::North.delta(), (0, -1));
+        assert_eq!(Direction::East.delta(), (1, 0));
+    }
+
+    #[test]
+    fn direction_labels() {
+        assert_eq!(Direction::North.key(), "north");
+        for d in Direction::ALL {
+            assert_eq!(Direction::parse(d.key()), Some(d));
+            assert_eq!(Direction::parse(d.label()), Some(d));
+        }
+        assert_eq!(Direction::North.label(), "北");
+        assert_eq!(Direction::West.label(), "西");
+    }
+
+    #[test]
+    fn parse_directions_in_many_forms() {
+        assert_eq!(Direction::parse("north"), Some(Direction::North));
+        assert_eq!(Direction::parse(" N "), Some(Direction::North));
+        assert_eq!(Direction::parse("北"), Some(Direction::North));
+        assert_eq!(Direction::parse("きた"), Some(Direction::North));
+        assert_eq!(Direction::parse("キタ"), Some(Direction::North));
+        assert_eq!(Direction::parse("南"), Some(Direction::South));
+        assert_eq!(Direction::parse("ひがし"), Some(Direction::East));
+        assert_eq!(Direction::parse("west"), Some(Direction::West));
+        assert_eq!(Direction::parse("上"), None);
+    }
+
+    #[test]
+    fn normalize_converts_katakana_and_case() {
+        assert_eq!(normalize("  カギ "), "かぎ");
+        assert_eq!(normalize("Desk"), "desk");
+        assert_eq!(normalize("赤い ボタン"), "赤いぼたん");
+    }
+
+    #[test]
+    fn names_match_by_id_name_or_alias() {
+        let aliases = vec!["つくえ".to_string(), "デスク".to_string()];
+        assert!(names_match("desk", "desk", "机", &aliases));
+        assert!(names_match("机", "desk", "机", &aliases));
+        assert!(names_match("ツクエ", "desk", "机", &aliases));
+        assert!(names_match("ですく", "desk", "机", &aliases));
+        assert!(!names_match("いす", "desk", "机", &aliases));
+        assert!(!names_match("", "desk", "机", &aliases));
+    }
+
+    #[test]
+    fn game_status_is_over() {
+        assert!(!GameStatus::Playing.is_over());
+        assert!(GameStatus::Escaped.is_over());
+        assert!(GameStatus::OutOfTurns.is_over());
+        assert!(GameStatus::Dead { cause: "x".into() }.is_over());
+    }
+
+    #[test]
+    fn tones_have_text() {
+        for tone in Tone::ALL {
+            assert!(!tone.label().is_empty());
+            assert!(!tone.style_instructions().is_empty());
+        }
+    }
+}
