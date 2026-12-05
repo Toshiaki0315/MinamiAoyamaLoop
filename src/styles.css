@@ -143,6 +143,18 @@ body {
   display: none;
 }
 
+.bubble--solution {
+  align-self: center;
+  width: min(520px, 90%);
+  background: rgba(255, 200, 87, 0.06);
+  border: 1px solid var(--amber);
+  border-radius: var(--radius);
+}
+
+.bubble--solution .bubble__speaker {
+  color: var(--amber);
+}
+
 /* typing indicator */
 .typing__dots {
   display: flex;

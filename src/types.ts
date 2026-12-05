@@ -1,6 +1,6 @@
 // Mirrors the serialised Rust types in src-tauri/src/session/mod.rs.
 
-export type MessageKind = "gm" | "system" | "player";
+export type MessageKind = "gm" | "system" | "player" | "solution";
 
 export interface ChatMessage {
   kind: MessageKind;

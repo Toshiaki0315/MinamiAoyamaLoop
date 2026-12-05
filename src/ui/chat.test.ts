@@ -16,6 +16,13 @@ describe("createBubble", () => {
     expect(el.querySelector(".bubble__text")?.textContent).toContain("<img");
   });
 
+  it("renders the model answer as its own bubble", () => {
+    const el = createBubble({ kind: "solution", text: "最短 2 ターン\n1. 机を調べる\n2. 鍵を取る" });
+    expect(el.classList.contains("bubble--solution")).toBe(true);
+    expect(el.querySelector(".bubble__speaker")?.textContent).toBe("模範解答");
+    expect(el.querySelector(".bubble__text")?.textContent).toContain("1. 机を調べる");
+  });
+
   it("uses distinct classes for each kind", () => {
     expect(createBubble({ kind: "system", text: "x" }).className).toContain("bubble--system");
     expect(createBubble({ kind: "player", text: "x" }).className).toContain("bubble--player");

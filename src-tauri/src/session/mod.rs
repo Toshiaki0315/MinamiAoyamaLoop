@@ -7,6 +7,7 @@ pub mod text;
 use crate::game::engine;
 use crate::game::generator::generate;
 use crate::game::model::{GameStatus, GameWorld};
+use crate::game::solver::shortest_plan;
 use crate::llm::LlmClient;
 use interpreter::{interpret, interpret_offline, Interpretation};
 use serde::Serialize;
@@ -19,6 +20,8 @@ pub enum MessageKind {
     Gm,
     /// Short mechanical notices (item get, turns left, ...).
     System,
+    /// The model answer shown after a failed run.
+    Solution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -69,6 +72,8 @@ pub struct TurnResponse {
 
 pub struct GameSession {
     world: GameWorld,
+    /// The world as generated, used to compute the model answer.
+    initial_world: GameWorld,
     llm: Arc<dyn LlmClient>,
     llm_enabled: bool,
 }
@@ -79,7 +84,7 @@ impl GameSession {
     }
 
     pub fn from_world(world: GameWorld, llm: Arc<dyn LlmClient>) -> Self {
-        Self { world, llm, llm_enabled: true }
+        Self { initial_world: world.clone(), world, llm, llm_enabled: true }
     }
 
     pub fn world(&self) -> &GameWorld {
@@ -116,6 +121,7 @@ impl GameSession {
         );
         if !was_over && self.world.status.is_over() {
             messages.push(ChatMessage::gm(narrator::narrate_ending(self.active_llm(), &self.world)));
+            messages.extend(self.model_answer());
         }
         self.respond(messages)
     }
@@ -141,6 +147,18 @@ impl GameSession {
             status: world.status.clone(),
             llm_enabled: self.llm_enabled,
         }
+    }
+
+    /// The optimal route from the start, shown when the player failed.
+    fn model_answer(&self) -> Option<ChatMessage> {
+        if self.world.status == GameStatus::Escaped {
+            return None;
+        }
+        let plan = shortest_plan(&self.initial_world)?;
+        Some(ChatMessage {
+            kind: MessageKind::Solution,
+            text: text::model_answer(&self.initial_world, &plan),
+        })
     }
 
     fn active_llm(&self) -> Option<&dyn LlmClient> {
@@ -265,6 +283,60 @@ mod tests {
         let r = s.submit("   ");
         assert_eq!(r.messages, vec![ChatMessage::system("コマンドを入力してください。")]);
         assert!(mock.requests().is_empty());
+    }
+
+    fn offline(world: GameWorld) -> GameSession {
+        let mock = MockLlmClient::new();
+        mock.push_error(LlmError::Unavailable("off".into()));
+        GameSession::from_world(world, Arc::new(mock))
+    }
+
+    #[test]
+    fn running_out_of_turns_shows_model_answer_from_the_start() {
+        let mut w = test_world();
+        w.player.turns_left = 2;
+        let mut s = offline(w);
+        s.submit("机を調べる");
+        let r = s.submit("東へ行く");
+        assert_eq!(r.state.status, GameStatus::OutOfTurns);
+        let answers = texts(&r, MessageKind::Solution);
+        assert_eq!(
+            answers,
+            vec!["最短 4 ターン\n1. 机を調べる\n2. 鍵を取る\n3. 東へ行く（→ 屋上）\n4. 鍵を扉に使う".to_string()]
+        );
+        assert_eq!(r.messages.last().unwrap().kind, MessageKind::Solution);
+    }
+
+    #[test]
+    fn dying_shows_model_answer() {
+        use crate::game::model::FeatureKind;
+        let mut w = test_world();
+        w.rooms[0].features.push(feature("redbutton", "赤いボタン", FeatureKind::Trap { cause: "床が抜けた。".into() }));
+        let mut s = offline(w);
+        let r = s.submit("赤いボタンを押す");
+        assert!(matches!(r.state.status, GameStatus::Dead { .. }));
+        assert_eq!(texts(&r, MessageKind::Solution).len(), 1);
+    }
+
+    #[test]
+    fn escaping_shows_no_model_answer() {
+        let mut s = offline(test_world());
+        let mut all = Vec::new();
+        for input in ["机を調べる", "鍵を取る", "東へ行く", "鍵を扉に使う"] {
+            all.extend(s.submit(input).messages);
+        }
+        assert_eq!(s.world().status, GameStatus::Escaped);
+        assert!(all.iter().all(|m| m.kind != MessageKind::Solution));
+    }
+
+    #[test]
+    fn model_answer_is_shown_only_once() {
+        let mut w = test_world();
+        w.player.turns_left = 1;
+        let mut s = offline(w);
+        s.submit("東へ行く");
+        let after = s.submit("西へ行く");
+        assert!(texts(&after, MessageKind::Solution).is_empty());
     }
 
     #[test]

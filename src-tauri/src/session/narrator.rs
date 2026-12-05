@@ -53,6 +53,36 @@ pub fn narrate_turn(
     ask(llm, request).unwrap_or(facts)
 }
 
+/// Extra rules for the opening narration: the player has done nothing yet.
+pub fn intro_instructions(world: &GameWorld) -> String {
+    format!(
+        "{base}\
+これはゲーム開始時の導入文です。主人公はこの場所で、今まさに意識を取り戻した直後である。\
+主人公が歩く・進む・踏み出す・たどり着く・調べる・触れる・開ける・取るといった行動をした描写は書かないこと。\
+扉や箱が開く、動くなど、事実にない状態の変化も書かないこと。\
+方角や進める道には触れないこと。\
+問いかけで終わらせず、2〜3文の情景描写で締めること。",
+        base = instructions(world)
+    )
+}
+
+/// Phrases that narrate the player acting (or point at directions), which an
+/// intro must not contain.
+pub const INTRO_FORBIDDEN_PHRASES: &[&str] = &[
+    "歩き出", "歩いて", "歩を進め", "進んだ", "進むと", "進み", "向かった", "向かうと",
+    "踏み出", "足を踏み入れ", "手に取", "調べ", "触れ", "開け", "開く", "開いて",
+    "どちら", "だろうか", "べきか", "たどり着", "やって来", "動け",
+    "北に", "東に", "南に", "西に", "北へ", "東へ", "南へ", "西へ",
+];
+
+/// True when an intro stays within the facts of the starting scene.
+pub fn is_acceptable_intro(text: &str) -> bool {
+    !INTRO_FORBIDDEN_PHRASES.iter().any(|p| text.contains(p))
+}
+
+/// Attempts at an acceptable intro before using the fixed text.
+const INTRO_ATTEMPTS: usize = 2;
+
 /// Opening narration for a new run.
 pub fn narrate_intro(llm: Option<&dyn LlmClient>, world: &GameWorld) -> String {
     let facts = room_facts(world).join("\n");
@@ -60,9 +90,17 @@ pub fn narrate_intro(llm: Option<&dyn LlmClient>, world: &GameWorld) -> String {
         "気がつくと、深夜の南青山に立っていた。この夜はもう何度も繰り返されている——終わらないループだ。\n{facts}"
     );
     let prompt = format!(
-        "ゲーム開始。主人公は同じ夜を繰り返す南青山で目を覚ました。出口を見つけてループを抜け出すのが目的。\n事実:\n{facts}"
+        "導入文を書いてください。主人公は同じ夜を繰り返す南青山で、たった今この場所で我に返ったところ。\n事実:\n{facts}"
     );
-    ask(llm, LlmRequest::new(prompt).with_instructions(instructions(world))).unwrap_or(fallback)
+    let request = LlmRequest::new(prompt).with_instructions(intro_instructions(world));
+    for _ in 0..INTRO_ATTEMPTS {
+        match ask(llm, request.clone()) {
+            Some(text) if is_acceptable_intro(&text) => return text,
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    fallback
 }
 
 /// Ironic one-paragraph summary when the game ends.
@@ -186,6 +224,66 @@ mod tests {
         let fallback = narrate_intro(None, &w);
         assert!(fallback.contains("喫茶店"));
         assert!(fallback.contains("ループ"));
+    }
+
+    #[test]
+    fn intro_tells_the_model_the_player_has_not_acted_yet() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["x"]);
+        narrate_intro(Some(&llm), &w);
+        let req = &llm.requests()[0];
+        let instructions = req.instructions.as_deref().unwrap();
+        assert!(instructions.contains(w.tone.style_instructions()));
+        assert!(instructions.contains("意識を取り戻した直後"));
+        assert!(instructions.contains("歩く・進む"));
+        assert!(instructions.contains("方角や進める道には触れない"));
+        // The goal belongs in the system notice; in the prompt it invites the
+        // model to narrate the player setting off.
+        assert!(!req.prompt.contains("出口を見つけて"));
+        assert!(req.prompt.contains("我に返った"));
+    }
+
+
+    #[test]
+    fn acceptable_intro_rejects_actions_directions_and_questions() {
+        assert!(is_acceptable_intro("南青山、古書店。天井まで本が積み上がっている。"));
+        assert!(is_acceptable_intro("開いたマンホールから冷たい風が吹き上げる。"));
+        assert!(!is_acceptable_intro("古書店にたどり着いた。"));
+        assert!(!is_acceptable_intro("北に道が続いている。"));
+        assert!(!is_acceptable_intro("金庫の扉が開く。"));
+        assert!(!is_acceptable_intro("どちらへ進むべきか。"));
+    }
+
+    #[test]
+    fn intro_retries_once_when_the_model_breaks_the_rules() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["喫茶店にたどり着いた。", "コーヒーの香りが漂う。"]);
+        assert_eq!(narrate_intro(Some(&llm), &w), "コーヒーの香りが漂う。");
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[test]
+    fn intro_falls_back_when_retry_also_breaks_the_rules() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["北へ歩き出した。", "東に道が続いている。"]);
+        assert_eq!(narrate_intro(Some(&llm), &w), narrate_intro(None, &w));
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    /// Calls the real `fm` CLI. Run with `cargo test -- --ignored live_fm`.
+    #[test]
+    #[ignore = "requires macOS 27 fm with the license agreed"]
+    fn live_fm_intro_does_not_narrate_player_actions() {
+        use crate::game::generator::generate;
+        use crate::llm::fm::FmClient;
+        let llm = FmClient::system();
+        for seed in 0..8 {
+            let w = generate(seed);
+            let intro = narrate_intro(Some(&llm), &w);
+            println!("[seed {seed} / {}] {intro}", w.tone.label());
+            let hit = INTRO_FORBIDDEN_PHRASES.iter().find(|p| intro.contains(*p));
+            assert!(hit.is_none(), "seed {seed}: {hit:?} in {intro}");
+        }
     }
 
     #[test]

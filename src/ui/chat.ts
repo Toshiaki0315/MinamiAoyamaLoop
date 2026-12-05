@@ -5,6 +5,7 @@ export const SPEAKER_LABELS: Record<MessageKind, string> = {
   gm: "GM",
   system: "SYSTEM",
   player: "YOU",
+  solution: "模範解答",
 };
 
 export function createBubble(message: ChatMessage): HTMLElement {

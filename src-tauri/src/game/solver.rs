@@ -1,27 +1,60 @@
 //! Breadth-first solver that proves a generated world can be cleared and
 //! measures the minimum number of turns needed ("par").
 
-use super::model::{FeatureKind, GameWorld, ItemId, RoomId};
-use std::collections::{HashSet, VecDeque};
+use super::model::{Direction, FeatureId, FeatureKind, GameWorld, ItemId, RoomId};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Minimum number of turn-consuming actions needed to escape, or `None` if
-/// the world cannot be cleared.
-pub fn shortest_solution(world: &GameWorld) -> Option<u32> {
+/// One turn-consuming action of an optimal solution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Move { direction: Direction, to: RoomId },
+    /// Inspect an unlocked container, or use `with` on a locked one.
+    Open { feature: FeatureId, with: Option<ItemId> },
+    Take { item: ItemId },
+    /// Use `key` on the exit.
+    Escape { feature: FeatureId, key: ItemId },
+}
+
+/// An optimal sequence of actions from the world's current state to the
+/// escape, or `None` if the world cannot be cleared.
+pub fn shortest_plan(world: &GameWorld) -> Option<Vec<Step>> {
     let index = Index::build(world);
     let start = index.initial_state(world);
+    let mut parents: HashMap<State, (State, Step)> = HashMap::new();
     let mut seen = HashSet::from([start]);
-    let mut queue = VecDeque::from([(start, 0u32)]);
-    while let Some((state, cost)) = queue.pop_front() {
-        if index.can_escape(state) {
-            return Some(cost + 1);
+    let mut queue = VecDeque::from([start]);
+    while let Some(state) = queue.pop_front() {
+        if let Some(escape) = index.escape_step(state) {
+            let mut plan = reconstruct(&parents, start, state);
+            plan.push(escape);
+            return Some(plan);
         }
-        for next in index.successors(world, state) {
+        for (next, step) in index.successors(world, state) {
             if seen.insert(next) {
-                queue.push_back((next, cost + 1));
+                parents.insert(next, (state, step));
+                queue.push_back(next);
             }
         }
     }
     None
+}
+
+fn reconstruct(parents: &HashMap<State, (State, Step)>, start: State, end: State) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut current = end;
+    while current != start {
+        let (previous, step) = &parents[&current];
+        steps.push(step.clone());
+        current = *previous;
+    }
+    steps.reverse();
+    steps
+}
+
+/// Minimum number of turn-consuming actions needed to escape, or `None` if
+/// the world cannot be cleared.
+pub fn shortest_solution(world: &GameWorld) -> Option<u32> {
+    shortest_plan(world).map(|plan| plan.len() as u32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +66,7 @@ struct State {
 
 struct ContainerInfo {
     room: RoomId,
+    feature: FeatureId,
     contents: Vec<usize>,
     required: Option<usize>,
     initially_opened: bool,
@@ -42,8 +76,8 @@ struct ContainerInfo {
 struct Index {
     items: Vec<ItemId>,
     containers: Vec<ContainerInfo>,
-    /// `(room, required item bit)` for every exit.
-    exits: Vec<(RoomId, usize)>,
+    /// `(room, required item bit, feature id)` for every exit.
+    exits: Vec<(RoomId, usize, FeatureId)>,
 }
 
 impl Index {
@@ -58,6 +92,7 @@ impl Index {
                     FeatureKind::Container { contents, required_item, opened } => {
                         containers.push(ContainerInfo {
                             room: room.id,
+                            feature: feature.id.clone(),
                             contents: contents.iter().filter_map(bit).collect(),
                             required: required_item.as_ref().and_then(bit),
                             initially_opened: *opened,
@@ -65,7 +100,7 @@ impl Index {
                     }
                     FeatureKind::Exit { required_item } => {
                         if let Some(b) = bit(required_item) {
-                            exits.push((room.id, b));
+                            exits.push((room.id, b, feature.id.clone()));
                         }
                     }
                     _ => {}
@@ -91,20 +126,30 @@ impl Index {
         State { location: world.player.location, inventory, opened }
     }
 
-    fn can_escape(&self, state: State) -> bool {
+    fn escape_step(&self, state: State) -> Option<Step> {
         self.exits
             .iter()
-            .any(|(room, key)| *room == state.location && state.inventory & (1 << key) != 0)
+            .find(|(room, key, _)| *room == state.location && state.inventory & (1 << key) != 0)
+            .map(|(_, key, feature)| Step::Escape { feature: feature.clone(), key: self.items[*key].clone() })
     }
 
-    fn successors(&self, world: &GameWorld, state: State) -> Vec<State> {
+    fn successors(&self, world: &GameWorld, state: State) -> Vec<(State, Step)> {
         let mut next = Vec::new();
-        let room = &world.rooms[state.location];
-        next.extend(room.exits.values().map(|&to| State { location: to, ..state }));
-        next.extend(self.openable(state).map(|i| State { opened: state.opened | (1 << i), ..state }));
-        next.extend(
-            self.takeable(world, state).into_iter().map(|b| State { inventory: state.inventory | (1 << b), ..state }),
-        );
+        for (&direction, &to) in &world.rooms[state.location].exits {
+            next.push((State { location: to, ..state }, Step::Move { direction, to }));
+        }
+        for i in self.openable(state).collect::<Vec<_>>() {
+            let container = &self.containers[i];
+            let step = Step::Open {
+                feature: container.feature.clone(),
+                with: container.required.map(|b| self.items[b].clone()),
+            };
+            next.push((State { opened: state.opened | (1 << i), ..state }, step));
+        }
+        for b in self.takeable(world, state) {
+            let step = Step::Take { item: self.items[b].clone() };
+            next.push((State { inventory: state.inventory | (1 << b), ..state }, step));
+        }
         next
     }
 
@@ -239,11 +284,93 @@ mod tests {
     }
 
     #[test]
+    fn plan_for_loose_key() {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].items.push("key".into());
+        rooms[1].features.push(exit("key"));
+        let w = world(rooms, vec![item("key", "鍵")], 20);
+        assert_eq!(
+            shortest_plan(&w),
+            Some(vec![
+                Step::Take { item: "key".into() },
+                Step::Move { direction: Direction::East, to: 1 },
+                Step::Escape { feature: "door".into(), key: "key".into() },
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_for_locked_container() {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].features.push(container("safe", "金庫", &["key"], Some("memo")));
+        rooms[0].features.push(exit("key"));
+        rooms[1].items.push("memo".into());
+        let w = world(rooms, vec![item("key", "鍵"), item("memo", "メモ")], 20);
+        assert_eq!(
+            shortest_plan(&w),
+            Some(vec![
+                Step::Move { direction: Direction::East, to: 1 },
+                Step::Take { item: "memo".into() },
+                Step::Move { direction: Direction::West, to: 0 },
+                Step::Open { feature: "safe".into(), with: Some("memo".into()) },
+                Step::Take { item: "key".into() },
+                Step::Escape { feature: "door".into(), key: "key".into() },
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_for_unlocked_container() {
+        let mut rooms = corridor(&["A"]);
+        rooms[0].features.push(container("desk", "机", &["key"], None));
+        rooms[0].features.push(exit("key"));
+        let w = world(rooms, vec![item("key", "鍵")], 20);
+        assert_eq!(
+            shortest_plan(&w).unwrap()[0],
+            Step::Open { feature: "desk".into(), with: None }
+        );
+    }
+
+    #[test]
+    fn plan_length_matches_par_on_generated_worlds() {
+        for seed in 0..100 {
+            let w = crate::game::generator::generate(seed);
+            let plan = shortest_plan(&w).expect("solvable");
+            assert_eq!(Some(plan.len() as u32), shortest_solution(&w), "seed {seed}");
+            assert!(matches!(plan.last(), Some(Step::Escape { .. })), "seed {seed}");
+        }
+    }
+
+    /// Following the plan with the real engine escapes.
+    #[test]
+    fn plan_replays_through_engine() {
+        use crate::game::command::{Action, Command};
+        use crate::game::engine::apply;
+        for seed in 0..100 {
+            let mut w = crate::game::generator::generate(seed);
+            for step in shortest_plan(&w).unwrap() {
+                let command = match step {
+                    Step::Move { direction, .. } => Command::new(Action::Move).with_target(direction.key()),
+                    Step::Open { feature, with: None } => Command::new(Action::Inspect).with_target(feature),
+                    Step::Open { feature, with: Some(tool) } => {
+                        Command::new(Action::Use).with_item(tool).with_target(feature)
+                    }
+                    Step::Take { item } => Command::new(Action::Take).with_target(item),
+                    Step::Escape { feature, key } => Command::new(Action::Use).with_item(key).with_target(feature),
+                };
+                apply(&mut w, &command);
+            }
+            assert_eq!(w.status, crate::game::model::GameStatus::Escaped, "seed {seed}");
+        }
+    }
+
+    #[test]
     fn missing_key_is_unsolvable() {
         let mut rooms = corridor(&["A", "B"]);
         rooms[1].features.push(exit("key"));
         let w = world(rooms, vec![item("key", "鍵")], 20);
         assert_eq!(shortest_solution(&w), None);
+        assert_eq!(shortest_plan(&w), None);
     }
 
     #[test]

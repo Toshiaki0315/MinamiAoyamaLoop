@@ -3,6 +3,7 @@
 
 use crate::game::engine::GameEvent;
 use crate::game::model::*;
+use crate::game::solver::Step;
 
 pub const HELP_TEXT: &str = "自由な日本語で行動を入力できます。例:「北へ行く」「机を調べる」「鍵を取る」「鍵を扉に使う」「持ち物」「まわりを見る」。\
 移動・調べる・取る・使うは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
@@ -176,6 +177,32 @@ fn ending_notice(world: &GameWorld, events: &[GameEvent]) -> Option<String> {
     }
 }
 
+/// Model answer: the optimal plan as numbered Japanese commands, with names
+/// looked up in `world` (the world as it was at the start of the run).
+pub fn model_answer(world: &GameWorld, plan: &[Step]) -> String {
+    let mut lines = vec![format!("最短 {} ターン", plan.len())];
+    for (i, step) in plan.iter().enumerate() {
+        lines.push(format!("{}. {}", i + 1, step_command(world, step)));
+    }
+    lines.join("\n")
+}
+
+fn step_command(world: &GameWorld, step: &Step) -> String {
+    match step {
+        Step::Move { direction, to } => {
+            format!("{}へ行く（→ {}）", direction.label(), world.rooms[*to].name)
+        }
+        Step::Open { feature, with: None } => format!("{}を調べる", feature_name(world, feature)),
+        Step::Open { feature, with: Some(tool) } => {
+            format!("{}を{}に使う", world.item_name(tool), feature_name(world, feature))
+        }
+        Step::Take { item } => format!("{}を取る", world.item_name(item)),
+        Step::Escape { feature, key } => {
+            format!("{}を{}に使う", world.item_name(key), feature_name(world, feature))
+        }
+    }
+}
+
 /// Joins names with the Japanese list separator.
 pub fn join_names(names: &[String]) -> String {
     names.join("、")
@@ -310,5 +337,28 @@ mod tests {
             true,
         );
         assert_eq!(n[0], "金庫の中から【鍵】が見つかった。");
+    }
+
+    #[test]
+    fn model_answer_lists_numbered_commands() {
+        let w = test_world();
+        let plan = vec![
+            Step::Open { feature: "desk".into(), with: None },
+            Step::Take { item: "memo".into() },
+            Step::Open { feature: "safe".into(), with: Some("memo".into()) },
+            Step::Take { item: "key".into() },
+            Step::Move { direction: Direction::East, to: 1 },
+            Step::Escape { feature: "door".into(), key: "key".into() },
+        ];
+        assert_eq!(
+            model_answer(&w, &plan),
+            "最短 6 ターン\n\
+1. 机を調べる\n\
+2. メモを取る\n\
+3. メモを金庫に使う\n\
+4. 鍵を取る\n\
+5. 東へ行く（→ 屋上）\n\
+6. 鍵を扉に使う"
+        );
     }
 }
