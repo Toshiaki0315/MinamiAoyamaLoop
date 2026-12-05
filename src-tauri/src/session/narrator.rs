@@ -85,9 +85,13 @@ pub fn turn_rules(world: &GameWorld, events: &[GameEvent]) -> TurnRules {
     TurnRules { required, forbidden }
 }
 
-/// Interactions that must not appear when the player only moved or looked.
-const UNTAKEN_ACTION_PHRASES: &[&str] =
-    &["開け", "開い", "開く", "押し", "押す", "押さ", "鳴り", "鳴っ", "鳴る", "動き出", "動い", "手に取", "手をかけ", "触れ", "拾"];
+/// Interactions (and objects coming to life by themselves) that must not
+/// appear when the player only moved or looked.
+const UNTAKEN_ACTION_PHRASES: &[&str] = &[
+    "開け", "開い", "開く", "押し", "押す", "押さ", "鳴り", "鳴っ", "鳴る", "動き出", "動い",
+    "手に取", "手をかけ", "触れ", "拾",
+    "発光", "光った", "光り出", "光りだ", "点灯", "点滅", "作動", "起動", "輝き出", "輝きだ",
+];
 
 /// Phrases that undo an escape (the loop restarting, a threat closing in).
 const LOOP_GOES_ON_PHRASES: &[&str] =
@@ -397,6 +401,27 @@ mod tests {
         assert!(!is_acceptable_turn("屋上。扉が静かに動き出した。開いたマンホールがある。", &rules));
         assert!(!is_acceptable_turn("屋上。扉に手をかけた。開いたマンホールがある。", &rules));
         assert!(!is_acceptable_turn("屋上。扉に触れると冷たい。開いたマンホールがある。", &rules));
+    }
+
+    #[test]
+    fn acceptable_turn_rejects_devices_coming_to_life_on_their_own() {
+        let mut w = test_world();
+        w.player.location = 1;
+        let rules = turn_rules(&w, &[GameEvent::Looked]);
+        // Ambient light is fine; an untouched object lighting up or starting is not.
+        assert!(is_acceptable_turn("屋上。街灯の光が扉を照らす。", &rules));
+        for text in [
+            "屋上。扉の装置が発光した。",
+            "屋上。扉のランプが光った。",
+            "屋上。扉の上で赤い光が光り出す。",
+            "屋上。扉の表示が点灯した。",
+            "屋上。扉の端末が点滅している。",
+            "屋上。扉のモーターが作動した。",
+            "屋上。扉の機械が起動した。",
+            "屋上。扉の計器が輝き出した。",
+        ] {
+            assert!(!is_acceptable_turn(text, &rules), "{text}");
+        }
     }
 
     #[test]
