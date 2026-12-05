@@ -6,7 +6,7 @@ use crate::game::model::{names_match, normalize, Direction, Feature, GameWorld};
 use crate::llm::{LlmClient, LlmError, LlmRequest};
 
 pub const INTERPRETER_INSTRUCTIONS: &str = "あなたはレトロなテキストアドベンチャーのコマンド解析器です。\
-プレイヤーの日本語の入力を、指定された JSON スキーマに沿って1つのコマンドに変換してください。\
+プレイヤーの入力（日本語、または LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR のような英語）を、指定された JSON スキーマに沿って1つのコマンドに変換してください。\
 target と item には、候補リストにある ID をそのまま使ってください。\
 移動の target は north / east / south / west のいずれかです。\
 解釈できない場合は action を unknown にしてください。";
@@ -186,6 +186,7 @@ mod tests {
     fn request_carries_schema_and_instructions() {
         let req = build_request(&test_world(), "x");
         assert_eq!(req.instructions.as_deref(), Some(INTERPRETER_INSTRUCTIONS));
+        assert!(INTERPRETER_INSTRUCTIONS.contains("GO NORTH"), "English input is welcome");
         let schema: serde_json::Value = serde_json::from_str(req.schema.as_deref().unwrap()).unwrap();
         assert_eq!(schema, intent_schema());
     }

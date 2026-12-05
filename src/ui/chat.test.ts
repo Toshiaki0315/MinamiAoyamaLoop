@@ -57,6 +57,24 @@ describe("ChatTimeline", () => {
     expect(root.querySelector(".typing")).toBeNull();
   });
 
+  it("tags the latest player bubble with the parsed command", () => {
+    timeline.append([
+      { kind: "player", text: "北へ" },
+      { kind: "gm", text: "北に進んだ。" },
+      { kind: "player", text: "かぎを とる" },
+    ]);
+    timeline.tagLastPlayer("TAKE 真鍮の鍵");
+    const tags = [...root.querySelectorAll(".bubble__echo")].map((e) => e.textContent);
+    expect(tags).toEqual(["> TAKE 真鍮の鍵"]);
+    expect(root.querySelectorAll(".bubble--player")[1].querySelector(".bubble__echo")).not.toBeNull();
+  });
+
+  it("ignores a tag when there is no player bubble", () => {
+    timeline.append([{ kind: "gm", text: "a" }]);
+    timeline.tagLastPlayer("LOOK");
+    expect(root.querySelector(".bubble__echo")).toBeNull();
+  });
+
   it("clears all messages", () => {
     timeline.append([{ kind: "gm", text: "a" }]);
     timeline.clear();

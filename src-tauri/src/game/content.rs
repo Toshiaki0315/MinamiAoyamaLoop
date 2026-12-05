@@ -27,6 +27,12 @@ pub struct LockPair {
     pub container: FeatureTemplate,
 }
 
+/// A B-movie interruption that costs a turn the first time a room is entered.
+pub struct AmbushTemplate {
+    pub threat: &'static str,
+    pub text: &'static str,
+}
+
 pub struct TrapTemplate {
     pub feature: FeatureTemplate,
     pub cause: &'static str,
@@ -143,6 +149,24 @@ pub const TRAPS: &[TrapTemplate] = &[
         feature: FeatureTemplate { id: "manhole", name: "開いたマンホール", aliases: &["まんほーる"], description: "底の見えない穴から、冷たい風が吹き上げている。" },
         cause: "マンホールを覗き込みすぎて、闇に吸い込まれた。",
     },
+    TrapTemplate {
+        feature: FeatureTemplate { id: "ajardoor", name: "半開きのドア", aliases: &["はんびらき"], description: "隙間の向こうで、誰かが息を殺している気配がする。" },
+        cause: "不用意にドアを押し開けた途端、待ち構えていた敵性忍者の手裏剣が飛んできた。",
+    },
+    TrapTemplate {
+        feature: FeatureTemplate { id: "device", name: "怪しい装置", aliases: &["そうち", "装置"], description: "ランプが点滅する箱。「触ルナ 危険」と手書きの札。" },
+        cause: "怪しい装置に触れた瞬間、警報が鳴り響き、謎のセキュリティ・ロボに取り押さえられた。",
+    },
+    TrapTemplate {
+        feature: FeatureTemplate { id: "hangingscroll", name: "掛け軸", aliases: &["かけじく"], description: "なぜか洋室に掛かった掛け軸。裏側がわずかに膨らんでいる。" },
+        cause: "掛け軸をめくると、裏に貼りついていた敵性忍者と目が合った。次の瞬間、意識が途切れた。",
+    },
+];
+
+pub const AMBUSHES: &[AmbushTemplate] = &[
+    AmbushTemplate { threat: "敵性忍者", text: "天井から敵性忍者が降ってきた！ 煙玉をかわして物陰に身を潜めるうちに、時間が過ぎていく。" },
+    AmbushTemplate { threat: "謎のセキュリティ・ロボ", text: "謎のセキュリティ・ロボが「シンニュウシャ、ハッケン」と巡回してきた。息を殺してやり過ごす。" },
+    AmbushTemplate { threat: "黒服の男たち", text: "黒服の男たちに「例のフロッピーはどこだ」と詰め寄られた。人違いだと説明するのに手間取った。" },
 ];
 
 #[cfg(test)]
@@ -188,6 +212,14 @@ mod tests {
                 assert!(seen.insert(name.clone()), "duplicate name {name} ({id})");
             }
         }
+    }
+
+    #[test]
+    fn traps_include_80s_b_grade_threats() {
+        let causes: String = TRAPS.iter().map(|t| t.cause).collect();
+        assert!(causes.contains("敵性忍者"));
+        assert!(causes.contains("セキュリティ・ロボ"));
+        assert!(TRAPS.iter().any(|t| t.feature.name.contains("ドア")), "opening a door carelessly");
     }
 
     #[test]

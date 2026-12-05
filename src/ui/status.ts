@@ -17,6 +17,12 @@ export function statusLabel(status: GameStatus): string {
   }
 }
 
+function heading(text: string, english: string): HTMLElement {
+  const node = el("h2", "status__heading", text);
+  node.dataset.en = english;
+  return node;
+}
+
 function field(name: string, value: string, className = "status__value"): HTMLElement {
   const node = el("span", className, value);
   node.dataset.field = name;
@@ -39,13 +45,13 @@ function turnsSection(view: GameView): HTMLElement {
   const ratio = view.maxTurns > 0 ? view.turnsLeft / view.maxTurns : 0;
   fill.style.width = `${Math.round(ratio * 100)}%`;
   bar.append(fill);
-  section.append(el("h2", "status__heading", "残りターン"), turns, bar);
+  section.append(heading("残りターン", "TURNS"), turns, bar);
   return section;
 }
 
 function mapSection(view: GameView): HTMLElement {
   const section = el("section", "status__section");
-  section.append(el("h2", "status__heading", "近傍マップ"), renderMap(view.map));
+  section.append(heading("近傍マップ", "MAP"), renderMap(view.map));
   return section;
 }
 
@@ -59,7 +65,7 @@ function inventorySection(view: GameView): HTMLElement {
     li.title = item.description;
     list.append(li);
   }
-  section.append(el("h2", "status__heading", "所持品"), list);
+  section.append(heading("所持品", "INVENTORY"), list);
   return section;
 }
 
@@ -67,7 +73,7 @@ export function renderStatus(root: HTMLElement, view: GameView): void {
   root.classList.toggle("is-over", view.status.type !== "playing");
   const location = el("section", "status__section");
   location.append(
-    el("h2", "status__heading", "現在地"),
+    heading("現在地", "LOCATION"),
     field("location", view.location, "status__location"),
     row("進める方角", field("exits", view.exits.length ? view.exits.join("・") : "なし")),
   );

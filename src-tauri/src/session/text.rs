@@ -1,11 +1,13 @@
 //! Deterministic Japanese text for events. Used as facts fed to the LLM, as
 //! the fallback narration, and for system notices.
 
+use crate::game::command::{Action, Command};
 use crate::game::engine::GameEvent;
 use crate::game::model::*;
 use crate::game::solver::Step;
 
 pub const HELP_TEXT: &str = "自由な日本語で行動を入力できます。例:「北へ行く」「机を調べる」「鍵を取る」「鍵を扉に使う」「持ち物」「まわりを見る」。\
+英語の LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR / INVENTORY も通じます。\
 移動・調べる・取る・使うは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
 
 /// Factual description of the current room.
@@ -92,6 +94,7 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
             feature_name(world, feature)
         ),
         GameEvent::Died { cause } => cause.clone(),
+        GameEvent::Ambushed { text, .. } => text.clone(),
         GameEvent::OutOfTurns => {
             "時計の針が一周し、景色がぐにゃりと歪む。気がつけば、また同じ夜の始まりに立っていた。".to_string()
         }
@@ -100,7 +103,7 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
         GameEvent::NotUnderstood => {
             "その言葉はうまく理解できなかった。「調べる」「取る」「使う」「北へ行く」などと入力してみよう。".to_string()
         }
-        GameEvent::GameAlreadyOver => "このループは終わった。新しいゲームを始めよう。".to_string(),
+        GameEvent::GameAlreadyOver => "このループは終わった。「新しいゲーム」と入力するか、右上のボタンで次のループへ。".to_string(),
     };
     vec![line]
 }
@@ -152,6 +155,9 @@ pub fn system_notices(world: &GameWorld, events: &[GameEvent], consumed_turn: bo
 fn event_notice(world: &GameWorld, event: &GameEvent) -> Option<String> {
     match event {
         GameEvent::Taken { item } => Some(format!("【{}】を手に入れた。", world.item_name(item))),
+        GameEvent::Ambushed { threat, .. } => {
+            Some(format!("⚠ {threat}に足止めされ、{AMBUSH_TURN_COST} ターン余計に失った。"))
+        }
         GameEvent::Opened { feature, revealed, .. } if !revealed.is_empty() => Some(format!(
             "{}の中から{}が見つかった。",
             feature_name(world, feature),
@@ -175,6 +181,41 @@ fn ending_notice(world: &GameWorld, events: &[GameEvent]) -> Option<String> {
         GameStatus::OutOfTurns => Some("✖ GAME OVER — ターン切れ。夜がまた繰り返される。".to_string()),
         GameStatus::Playing => None,
     }
+}
+
+/// The command as a terse English parser line ("GO NORTH", "USE メモ ON 金庫"),
+/// shown next to the player's input as a nod to 1980s adventures.
+pub fn command_echo(world: &GameWorld, command: &Command) -> String {
+    let name = |value: &Option<String>| value.as_deref().map(|v| display_name(world, v));
+    match command.action {
+        Action::Look => "LOOK".to_string(),
+        Action::Inventory => "INVENTORY".to_string(),
+        Action::Help => "HELP".to_string(),
+        Action::Unknown => "???".to_string(),
+        Action::Move => {
+            let direction = command.target.as_deref().and_then(Direction::parse);
+            format!("GO {}", direction.map_or("?".to_string(), |d| d.key().to_ascii_uppercase()))
+        }
+        Action::Inspect => format!("EXAMINE {}", name(&command.target).unwrap_or_default()).trim_end().to_string(),
+        Action::Take => format!("TAKE {}", name(&command.target).unwrap_or_default()).trim_end().to_string(),
+        Action::Use => match (name(&command.item), name(&command.target)) {
+            (Some(item), Some(target)) => format!("USE {item} ON {target}"),
+            (Some(one), None) | (None, Some(one)) => format!("USE {one}"),
+            (None, None) => "USE".to_string(),
+        },
+    }
+}
+
+/// The world's name for an id or name; unknown values as typed, upper-cased.
+fn display_name(world: &GameWorld, value: &str) -> String {
+    let feature = world
+        .rooms
+        .iter()
+        .flat_map(|r| &r.features)
+        .find(|f| names_match(value, &f.id, &f.name, &f.aliases))
+        .map(|f| f.name.clone());
+    let item = || world.items.values().find(|i| names_match(value, &i.id, &i.name, &i.aliases)).map(|i| i.name.clone());
+    feature.or_else(item).unwrap_or_else(|| value.to_uppercase())
 }
 
 /// Model answer: the optimal plan as numbered Japanese commands, with names
@@ -220,6 +261,41 @@ mod tests {
         rooms[0].items.push("photo".into());
         rooms[1].features.push(exit("key"));
         world(rooms, vec![item("key", "鍵"), item("memo", "メモ"), item("photo", "写真")], 10)
+    }
+
+    #[test]
+    fn help_mentions_english_commands() {
+        assert!(HELP_TEXT.contains("LOOK"));
+        assert!(HELP_TEXT.contains("GO NORTH"));
+    }
+
+    #[test]
+    fn ambush_is_narrated_and_announced_as_lost_time() {
+        let w = test_world();
+        let events = [GameEvent::Ambushed { threat: "敵性忍者".into(), text: "敵性忍者が降ってきた！".into() }];
+        assert_eq!(fact_lines(&w, &events), ["敵性忍者が降ってきた！"]);
+        let notices = system_notices(&w, &events, true).join("\n");
+        assert!(notices.contains("足止め"));
+        assert!(notices.contains(&format!("{AMBUSH_TURN_COST} ターン")));
+    }
+
+    #[test]
+    fn command_echo_reads_like_an_80s_parser() {
+        use crate::game::command::{Action, Command};
+        let w = test_world();
+        let echo = |c: Command| command_echo(&w, &c);
+        assert_eq!(echo(Command::new(Action::Look)), "LOOK");
+        assert_eq!(echo(Command::new(Action::Inventory)), "INVENTORY");
+        assert_eq!(echo(Command::new(Action::Help)), "HELP");
+        assert_eq!(echo(Command::new(Action::Unknown)), "???");
+        assert_eq!(echo(Command::new(Action::Move).with_target("north")), "GO NORTH");
+        assert_eq!(echo(Command::new(Action::Move)), "GO ?");
+        assert_eq!(echo(Command::new(Action::Inspect).with_target("desk")), "EXAMINE 机");
+        assert_eq!(echo(Command::new(Action::Take).with_target("photo")), "TAKE 写真");
+        assert_eq!(echo(Command::new(Action::Use).with_item("memo").with_target("safe")), "USE メモ ON 金庫");
+        assert_eq!(echo(Command::new(Action::Use).with_target("safe")), "USE 金庫");
+        // Names the world does not know are echoed as typed.
+        assert_eq!(echo(Command::new(Action::Take).with_target("ufo")), "TAKE UFO");
     }
 
     #[test]

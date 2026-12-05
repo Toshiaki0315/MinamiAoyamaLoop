@@ -233,6 +233,7 @@ pub(crate) mod fixtures {
             player: PlayerState { location: 0, inventory: vec![], turns_left: max_turns, turns_taken: 0 },
             max_turns,
             status: GameStatus::Playing,
+            ambush: None,
         }
     }
 

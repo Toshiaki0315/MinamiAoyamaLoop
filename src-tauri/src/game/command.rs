@@ -129,7 +129,7 @@ pub fn parse_rule_based(input: &str, world: &GameWorld) -> Command {
     if let Some(direction) = parse_direction(&text) {
         return Command::new(Action::Move).with_target(direction.key());
     }
-    let entities = find_entities(&text, world);
+    let entities = find_entities(&text, input, world);
     build_command(detect_verb(&text), &entities, contains_any(&text, LOOK_WORDS))
 }
 
@@ -147,6 +147,7 @@ const MOVE_SUFFIXES: &[&str] = &[
 const USE_WORDS: &[&str] = &[
     "つかう", "使う", "使っ", "つかっ", "使用", "use", "おす", "押す", "押し", "さわる", "触る",
     "ふれる", "触れ", "いれる", "入れる", "まわす", "回す", "さす", "差す", "挿す", "touch", "push",
+    "press",
 ];
 const TAKE_WORDS: &[&str] = &[
     "とる", "取る", "拾う", "ひろう", "てにいれる", "手に入れる", "もらう", "take", "get", "pick",
@@ -224,7 +225,7 @@ fn detect_verb(text: &str) -> Verb {
 
 /// Finds every item/feature name mentioned in `text`, preferring longer
 /// names when matches overlap, ordered by position.
-fn find_entities(text: &str, world: &GameWorld) -> Vec<EntityMatch> {
+fn find_entities(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatch> {
     let mut matches = Vec::new();
     for (id, kind, names) in vocabulary(world) {
         for name in names.iter().map(|n| normalize(n)).filter(|n| !n.is_empty()) {
@@ -233,6 +234,7 @@ fn find_entities(text: &str, world: &GameWorld) -> Vec<EntityMatch> {
             }
         }
     }
+    matches.extend(english_matches(text, input, world));
     matches.sort_by_key(|m| std::cmp::Reverse(m.end - m.start));
     let mut chosen: Vec<EntityMatch> = Vec::new();
     for m in matches {
@@ -244,6 +246,32 @@ fn find_entities(text: &str, world: &GameWorld) -> Vec<EntityMatch> {
     }
     chosen.sort_by_key(|m| m.start);
     chosen
+}
+
+/// Words that carry no object in English commands ("USE KEY ON THE DOOR").
+const ENGLISH_STOP_WORDS: &[&str] = &[
+    "the", "use", "take", "get", "pick", "open", "look", "examine", "check", "push", "press",
+    "touch", "with", "into", "onto", "from", "inspect", "move", "walk", "north", "east", "south", "west",
+];
+
+/// Shortest English word that may stand for part of an id ("key" → "brasskey").
+const MIN_ENGLISH_WORD: usize = 3;
+
+/// English words in the input that are part of an id, located in `text`.
+fn english_matches(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatch> {
+    let words = input
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| w.len() >= MIN_ENGLISH_WORD && !ENGLISH_STOP_WORDS.contains(&w.as_str()));
+    let vocabulary = vocabulary(world);
+    let mut matches = Vec::new();
+    for word in words {
+        let Some(start) = text.find(word.as_str()) else { continue };
+        for (id, kind, _) in vocabulary.iter().filter(|(id, _, _)| id.contains(word.as_str())) {
+            matches.push(EntityMatch { id: id.clone(), kind: *kind, start, end: start + word.len() });
+        }
+    }
+    matches
 }
 
 fn vocabulary(world: &GameWorld) -> Vec<(String, EntityKind, Vec<String>)> {
@@ -300,6 +328,33 @@ mod tests {
         let mut key = item("brasskey", "真鍮の鍵");
         key.aliases = vec!["かぎ".into(), "鍵".into()];
         world(rooms, vec![key, item("memo", "番号のメモ")], 20)
+    }
+
+    #[test]
+    fn english_commands_in_the_style_of_80s_adventures() {
+        let w = sample_world();
+        let p = |s: &str| parse_rule_based(s, &w);
+        assert_eq!(p("LOOK"), Command::new(Action::Look));
+        assert_eq!(p("GO EAST"), Command::new(Action::Move).with_target("east"));
+        assert_eq!(p("E"), Command::new(Action::Move).with_target("east"));
+        assert_eq!(p("INVENTORY"), Command::new(Action::Inventory));
+        assert_eq!(p("OPEN DESK"), Command::new(Action::Inspect).with_target("desk"));
+        assert_eq!(p("LOOK AT DESK"), Command::new(Action::Inspect).with_target("desk"));
+        // "key" is part of the id "brasskey"; "button" of "redbutton".
+        assert_eq!(p("TAKE KEY"), Command::new(Action::Take).with_target("brasskey"));
+        assert_eq!(p("PICK UP THE KEY"), Command::new(Action::Take).with_target("brasskey"));
+        assert_eq!(
+            p("USE KEY ON DOOR"),
+            Command::new(Action::Use).with_item("brasskey").with_target("door")
+        );
+        assert_eq!(p("PRESS BUTTON"), Command::new(Action::Use).with_target("redbutton"));
+    }
+
+    #[test]
+    fn short_english_words_do_not_match_ids() {
+        let w = sample_world();
+        // "ke" is too short to stand for brasskey.
+        assert_eq!(parse_rule_based("TAKE KE", &w), Command::new(Action::Take));
     }
 
     #[test]

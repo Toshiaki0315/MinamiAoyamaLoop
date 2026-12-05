@@ -30,6 +30,15 @@ export class ChatTimeline {
     this.scrollToEnd();
   }
 
+  /** Shows how the last player input was understood ("> GO NORTH"). */
+  tagLastPlayer(echo: string): void {
+    const players = this.root.querySelectorAll(".bubble--player");
+    const last = players[players.length - 1];
+    if (!last) return;
+    last.querySelector(".bubble__echo")?.remove();
+    last.append(el("span", "bubble__echo", `> ${echo}`));
+  }
+
   showTyping(): void {
     if (this.typing) return;
     this.typing = el("div", "bubble bubble--gm typing");

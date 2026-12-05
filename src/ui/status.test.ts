@@ -44,6 +44,13 @@ describe("renderStatus", () => {
     expect(sections[1].querySelectorAll("[data-field=map] .map__cell").length).toBe(9);
   });
 
+  it("pairs each heading with an English caption like an 80s status screen", () => {
+    const root = document.createElement("div");
+    renderStatus(root, sampleView());
+    const captions = [...root.querySelectorAll<HTMLElement>(".status__heading")].map((h) => h.dataset.en);
+    expect(captions).toEqual(["LOCATION", "MAP", "TURNS", "INVENTORY"]);
+  });
+
   it("lists inventory with descriptions as tooltips", () => {
     const root = document.createElement("div");
     renderStatus(root, sampleView());

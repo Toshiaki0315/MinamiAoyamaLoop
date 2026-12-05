@@ -24,6 +24,8 @@ pub enum GameEvent {
     NothingHappened { item: Option<ItemId>, target: Option<FeatureId> },
     Escaped { feature: FeatureId },
     Died { cause: String },
+    /// A one-off interruption that cost extra turns.
+    Ambushed { threat: String, text: String },
     OutOfTurns,
     ShowInventory,
     ShowHelp,
@@ -120,7 +122,19 @@ fn do_move(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
         return free(GameEvent::NoExit { direction: Some(direction) });
     };
     world.player.location = to;
-    spent(GameEvent::Moved { direction, to })
+    let mut result = spent(GameEvent::Moved { direction, to });
+    result.events.extend(spring_ambush(world, to));
+    result
+}
+
+/// Triggers the ambush the first time the player walks into its room.
+fn spring_ambush(world: &mut GameWorld, room: RoomId) -> Option<GameEvent> {
+    let ambush = world.ambush.as_mut().filter(|a| a.room == room && !a.triggered)?;
+    ambush.triggered = true;
+    let event = GameEvent::Ambushed { threat: ambush.threat.clone(), text: ambush.text.clone() };
+    world.player.turns_left = world.player.turns_left.saturating_sub(AMBUSH_TURN_COST);
+    world.player.turns_taken += AMBUSH_TURN_COST;
+    Some(event)
 }
 
 fn do_inspect(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
@@ -287,6 +301,45 @@ mod tests {
         assert_eq!(run(&mut w, cmd(Action::Help)).events, vec![GameEvent::ShowHelp]);
         assert_eq!(run(&mut w, cmd(Action::Unknown)).events, vec![GameEvent::NotUnderstood]);
         assert_eq!(w.player.turns_left, 10);
+    }
+
+    fn ambushed_world() -> GameWorld {
+        let mut w = test_world();
+        w.ambush = Some(Ambush { room: 1, threat: "敵性忍者".into(), text: "敵性忍者が降ってきた！".into(), triggered: false });
+        w
+    }
+
+    #[test]
+    fn first_entry_into_the_ambush_room_costs_an_extra_turn() {
+        let mut w = ambushed_world();
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(
+            r.events,
+            vec![
+                GameEvent::Moved { direction: Direction::East, to: 1 },
+                GameEvent::Ambushed { threat: "敵性忍者".into(), text: "敵性忍者が降ってきた！".into() },
+            ]
+        );
+        assert_eq!((w.player.turns_left, w.player.turns_taken), (10 - 1 - AMBUSH_TURN_COST, 1 + AMBUSH_TURN_COST));
+        assert!(w.ambush.as_ref().unwrap().triggered);
+    }
+
+    #[test]
+    fn ambush_happens_only_once() {
+        let mut w = ambushed_world();
+        run(&mut w, cmd(Action::Move).with_target("east"));
+        run(&mut w, cmd(Action::Move).with_target("west"));
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Moved { direction: Direction::East, to: 1 }]);
+    }
+
+    #[test]
+    fn ambush_can_use_up_the_last_turns() {
+        let mut w = ambushed_world();
+        w.player.turns_left = 2;
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events.last(), Some(&GameEvent::OutOfTurns));
+        assert_eq!((w.player.turns_left, w.status.clone()), (0, GameStatus::OutOfTurns));
     }
 
     #[test]

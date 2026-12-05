@@ -9,7 +9,8 @@ use crate::llm::{LlmClient, LlmRequest};
 pub fn instructions(world: &GameWorld) -> String {
     format!(
         "あなたは1980年代風テキストアドベンチャー『南青山ループ』のゲームマスターです。\
-舞台は同じ夜が繰り返される南青山。{style}\
+舞台は同じ夜が繰り返される南青山。都会的で洗練された街並みに、1980年代初期のパソコン用アドベンチャーゲームらしい、\
+少しチグハグなB級SFの気配が混ざっている。{style}\
 与えられた「事実」だけを元に、日本語で2〜4文の情景描写をしてください。\
 事実にない物・出口・アイテム・結果を創作しないこと。ゲームの判定を変えないこと。\
 プレイヤーへの選択肢の提示やメタな説明はしないこと。",
@@ -90,7 +91,7 @@ const UNTAKEN_ACTION_PHRASES: &[&str] =
 
 /// Phrases that undo an escape (the loop restarting, a threat closing in).
 const LOOP_GOES_ON_PHRASES: &[&str] =
-    &["再び", "また同じ", "繰り返", "近づ", "迫", "終わらない", "まだ終わ", "ループが続"];
+    &["再び", "また同じ", "繰り返", "近づ", "迫", "終わらない", "まだ終わ", "ループが続", "暗転", "逆回転"];
 
 fn event_terms(world: &GameWorld, event: &GameEvent) -> Vec<String> {
     match event {
@@ -101,6 +102,7 @@ fn event_terms(world: &GameWorld, event: &GameEvent) -> Vec<String> {
         | GameEvent::CannotTake { feature }
         | GameEvent::Escaped { feature } => vec![feature_name(world, feature)],
         GameEvent::InspectedItem { item } | GameEvent::Taken { item } => vec![world.item_name(item)],
+        GameEvent::Ambushed { threat, .. } => vec![threat.clone()],
         GameEvent::Opened { feature, revealed, .. } => {
             let mut terms = vec![feature_name(world, feature)];
             terms.extend(revealed.iter().map(|i| world.item_name(i)));
@@ -286,6 +288,8 @@ mod tests {
         let text = instructions(&test_world());
         assert!(text.contains(Tone::Comedy.style_instructions()));
         assert!(text.contains("創作しない"));
+        assert!(text.contains("都会的"), "urbane Minami-Aoyama");
+        assert!(text.contains("1980年代初期"), "early-80s PC adventure air");
     }
 
     #[test]
@@ -344,6 +348,8 @@ mod tests {
         assert_eq!(turn_rules(&w, &[GameEvent::Locked { feature: "desk".into() }]).required, ["机"]);
         assert_eq!(turn_rules(&w, &[GameEvent::Escaped { feature: "door".into() }]).required, ["扉"]);
         assert!(turn_rules(&w, &[GameEvent::OutOfTurns]).required.is_empty());
+        let ambushed = [GameEvent::Ambushed { threat: "敵性忍者".into(), text: "x".into() }];
+        assert_eq!(turn_rules(&w, &ambushed).required, ["敵性忍者"]);
     }
 
     #[test]
@@ -402,6 +408,8 @@ mod tests {
         assert!(!is_acceptable_turn("扉が開いた。だが影が近づいてくる。", &rules));
         assert!(!is_acceptable_turn("扉が開き、朝の光が差し込んだ。ループが続く。", &rules));
         assert!(!is_acceptable_turn("扉が開いた。だが夜はまだ終わらない。", &rules));
+        assert!(!is_acceptable_turn("扉が開き、朝の光が差した。光が消え、また暗転した。", &rules));
+        assert!(!is_acceptable_turn("扉が開いた。時計の針が逆回転した。", &rules));
     }
 
     #[test]

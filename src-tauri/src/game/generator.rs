@@ -27,7 +27,8 @@ pub fn generate(seed: u64) -> GameWorld {
 }
 
 fn is_fair(world: &GameWorld) -> bool {
-    shortest_solution(world).is_some_and(|par| par + MIN_SLACK <= world.max_turns)
+    let ambush = if world.ambush.is_some() { AMBUSH_TURN_COST } else { 0 };
+    shortest_solution(world).is_some_and(|par| par + ambush + MIN_SLACK <= world.max_turns)
 }
 
 fn build(seed: u64, attempt: u64) -> GameWorld {
@@ -39,6 +40,7 @@ fn build(seed: u64, attempt: u64) -> GameWorld {
     builder.place_puzzle(&mut rng);
     builder.place_distractors(&mut rng);
     builder.place_trap(&mut rng);
+    let ambush = place_ambush(&mut rng, builder.rooms.len());
     GameWorld {
         seed,
         tone,
@@ -47,7 +49,22 @@ fn build(seed: u64, attempt: u64) -> GameWorld {
         player: PlayerState { location: 0, inventory: vec![], turns_left: max_turns, turns_taken: 0 },
         max_turns,
         status: GameStatus::Playing,
+        ambush,
     }
+}
+
+/// Half of the runs get one ambush, never in the starting room.
+fn place_ambush(rng: &mut SeededRng, room_count: usize) -> Option<Ambush> {
+    if rng.range(0, 2) == 0 {
+        return None;
+    }
+    let template = rng.choose(content::AMBUSHES).expect("ambushes");
+    Some(Ambush {
+        room: rng.range(1, room_count),
+        threat: template.threat.into(),
+        text: template.text.into(),
+        triggered: false,
+    })
 }
 
 /// Places rooms on a grid by growing a random tree, then adds a few extra
@@ -368,7 +385,20 @@ mod tests {
         for seed in SEEDS {
             let w = generate(seed);
             let par = shortest_solution(&w).unwrap_or_else(|| panic!("unsolvable seed {seed}"));
-            assert!(par + MIN_SLACK <= w.max_turns, "seed {seed}: par {par} max {}", w.max_turns);
+            let ambush = if w.ambush.is_some() { AMBUSH_TURN_COST } else { 0 };
+            assert!(par + ambush + MIN_SLACK <= w.max_turns, "seed {seed}: par {par} max {}", w.max_turns);
+        }
+    }
+
+    #[test]
+    fn some_worlds_have_an_ambush_away_from_the_start() {
+        let ambushes: Vec<Ambush> = SEEDS.filter_map(|s| generate(s).ambush).collect();
+        assert!(!ambushes.is_empty(), "no ambush in any seed");
+        assert!(ambushes.len() < SEEDS.count(), "every seed has an ambush");
+        for ambush in &ambushes {
+            assert_ne!(ambush.room, 0, "ambush in the starting room");
+            assert!(!ambush.triggered);
+            assert!(ambush.text.contains(&ambush.threat));
         }
     }
 

@@ -1,4 +1,5 @@
 import { CommandHistory } from "./history";
+import { restartIntent } from "./restart";
 import type { ChatMessage, GameApi, GameView, TurnResponse } from "./types";
 import { ChatTimeline } from "./ui/chat";
 import { renderStatus } from "./ui/status";
@@ -14,9 +15,9 @@ export interface AppElements {
   retryButton: HTMLButtonElement;
 }
 
-const PLACEHOLDER_PLAYING = "例: つくえを しらべる / 北へ行く / かぎを とびらに つかう";
-const PLACEHOLDER_ESCAPED = "ゲーム終了。「新しいゲーム」で次のループへ";
-const PLACEHOLDER_FAILED = "ゲーム終了。「同じマップで再挑戦」か「新しいゲーム」を選べます";
+const PLACEHOLDER_PLAYING = "例: つくえを しらべる / 北へ行く / かぎを とびらに つかう / LOOK";
+const PLACEHOLDER_ESCAPED = "ゲーム終了。「新しいゲーム」と入力して次のループへ";
+const PLACEHOLDER_FAILED = "ゲーム終了。「再挑戦」で同じマップで再挑戦、「新しいゲーム」で次のループへ";
 
 /** Wires the chat UI to the game backend. */
 export class App {
@@ -24,6 +25,7 @@ export class App {
   private readonly history = new CommandHistory();
   private pending = false;
   private seed: number | undefined;
+  private over = false;
 
   constructor(
     private readonly api: GameApi,
@@ -53,6 +55,11 @@ export class App {
     const input = text.trim();
     if (!input || this.pending) return;
     this.history.push(input);
+    const restart = this.over ? restartIntent(input) : null;
+    if (restart) {
+      await this.start(restart === "retry" ? this.seed : undefined);
+      return;
+    }
     this.timeline.append([{ kind: "player", text: input }]);
     await this.request(() => this.api.submit(input));
   }
@@ -66,6 +73,7 @@ export class App {
     try {
       const response = await call();
       this.timeline.hideTyping();
+      if (response.echo) this.timeline.tagLastPlayer(response.echo);
       this.timeline.append(response.messages);
       this.updateState(response.state);
     } catch (error) {
@@ -79,6 +87,7 @@ export class App {
   private updateState(view: GameView): void {
     renderStatus(this.el.status, view);
     this.seed = view.seed;
+    this.over = view.status.type !== "playing";
     const failed = view.status.type === "dead" || view.status.type === "outOfTurns";
     this.el.retryButton.hidden = !failed;
     this.el.input.placeholder = placeholder(view);

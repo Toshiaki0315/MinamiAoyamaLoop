@@ -45,6 +45,8 @@ export interface GameView {
 export interface TurnResponse {
   messages: ChatMessage[];
   state: GameView;
+  /** The interpreted command in English ("GO NORTH"), for player turns. */
+  echo?: string | null;
 }
 
 export interface GameApi {

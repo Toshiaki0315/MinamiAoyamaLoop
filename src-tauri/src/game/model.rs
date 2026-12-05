@@ -142,10 +142,12 @@ pub enum Tone {
     SciFi,
     Comedy,
     Horror,
+    /// 1980s PC-magazine parody: urbane, surreal, B-movie sci-fi.
+    Parody,
 }
 
 impl Tone {
-    pub const ALL: [Tone; 4] = [Tone::Hardboiled, Tone::SciFi, Tone::Comedy, Tone::Horror];
+    pub const ALL: [Tone; 5] = [Tone::Hardboiled, Tone::SciFi, Tone::Comedy, Tone::Horror, Tone::Parody];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -153,6 +155,7 @@ impl Tone {
             Tone::SciFi => "SF",
             Tone::Comedy => "コメディ",
             Tone::Horror => "ホラー",
+            Tone::Parody => "80年代パロディ",
         }
     }
 
@@ -162,8 +165,24 @@ impl Tone {
             Tone::SciFi => "近未来SFの文体で、ネオンや電子機器の比喩を交える。",
             Tone::Comedy => "軽妙なコメディ調で、少しとぼけたツッコミを入れる。",
             Tone::Horror => "静かに不安を煽るホラー調で、音や気配を強調する。",
+            Tone::Parody => "1980年代のパソコン雑誌に載ったパロディ記事のような文体で、都会的に気取りつつ、\
+シュールでウィットの効いた一言を添える。ときどき大げさな宣伝文句やB級SF映画のような言い回しで茶化す。",
         }
     }
+}
+
+/// Extra turns an ambush costs.
+pub const AMBUSH_TURN_COST: u32 = 1;
+
+/// A one-off B-movie interruption (an enemy ninja, a security robot...): the
+/// first time the player enters `room`, it costs [`AMBUSH_TURN_COST`] turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ambush {
+    pub room: RoomId,
+    /// Who shows up, e.g. 敵性忍者. Narration must name it.
+    pub threat: String,
+    pub text: String,
+    pub triggered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -175,6 +194,7 @@ pub struct GameWorld {
     pub player: PlayerState,
     pub max_turns: u32,
     pub status: GameStatus,
+    pub ambush: Option<Ambush>,
 }
 
 impl GameWorld {
@@ -299,6 +319,16 @@ mod tests {
         assert!(GameStatus::Escaped.is_over());
         assert!(GameStatus::OutOfTurns.is_over());
         assert!(GameStatus::Dead { cause: "x".into() }.is_over());
+    }
+
+    #[test]
+    fn parody_tone_evokes_80s_pc_magazines() {
+        assert!(Tone::ALL.contains(&Tone::Parody));
+        assert_eq!(Tone::Parody.label(), "80年代パロディ");
+        let style = Tone::Parody.style_instructions();
+        assert!(style.contains("1980年代"));
+        assert!(style.contains("パソコン雑誌"));
+        assert!(style.contains("B級SF"));
     }
 
     #[test]

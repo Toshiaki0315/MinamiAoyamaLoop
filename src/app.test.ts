@@ -77,6 +77,12 @@ describe("App", () => {
     expect(els.status.querySelector("[data-field=turns]")?.textContent).toBe("11 / 15");
   });
 
+  it("tags the player bubble with the English echo of the command", async () => {
+    api.submit.mockResolvedValueOnce({ ...response("北に進んだ。"), echo: "GO NORTH" });
+    await app.send("北へ行く");
+    expect(els.timeline.querySelector(".bubble--player .bubble__echo")?.textContent).toBe("> GO NORTH");
+  });
+
   it("ignores blank input", async () => {
     await app.send("   ");
     expect(api.submit).not.toHaveBeenCalled();
@@ -171,5 +177,35 @@ describe("App", () => {
     pending.resolve(response("北に進んだ。"));
     await sending;
     expect(els.retryButton.disabled).toBe(false);
+  });
+
+  it("starts the next loop when 新しいゲーム is typed after the game ends", async () => {
+    api.submit.mockResolvedValueOnce(response("脱出した。", { status: { type: "escaped" } }));
+    await app.send("鍵を使う");
+    api.newGame.mockClear();
+    api.submit.mockClear();
+
+    await app.send("新しいゲーム");
+    expect(api.submit).not.toHaveBeenCalled();
+    expect(api.newGame).toHaveBeenCalledWith(undefined);
+    expect(bubbleTexts(els)).toEqual(["夜が始まる。"]);
+  });
+
+  it("replays the same map when 再挑戦 is typed after a failed run", async () => {
+    api.submit.mockResolvedValueOnce(response("時間切れ。", { status: { type: "outOfTurns" }, seed: 77 }));
+    await app.send("北");
+    api.submit.mockClear();
+
+    await app.send("再挑戦");
+    expect(api.submit).not.toHaveBeenCalled();
+    expect(api.newGame).toHaveBeenLastCalledWith(77);
+  });
+
+  it("treats 新しいゲーム as a normal command while still playing", async () => {
+    await app.start();
+    api.newGame.mockClear();
+    await app.send("新しいゲーム");
+    expect(api.newGame).not.toHaveBeenCalled();
+    expect(api.submit).toHaveBeenCalledWith("新しいゲーム");
   });
 });

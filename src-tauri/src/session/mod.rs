@@ -72,6 +72,8 @@ pub struct GameView {
 pub struct TurnResponse {
     pub messages: Vec<ChatMessage>,
     pub state: GameView,
+    /// The interpreted command in English ("GO NORTH"), for player turns.
+    pub echo: Option<String>,
 }
 
 pub struct GameSession {
@@ -118,6 +120,7 @@ impl GameSession {
         let mut messages = Vec::new();
         let command = self.interpret(input, &mut messages);
         let was_over = self.world.status.is_over();
+        let echo = text::command_echo(&self.world, &command);
         let result = engine::apply(&mut self.world, &command);
         self.visited.insert(self.world.player.location);
         let narration = narrator::narrate_turn(self.active_llm(), &self.world, input, &result.events);
@@ -131,7 +134,7 @@ impl GameSession {
             messages.push(ChatMessage::gm(narrator::narrate_ending(self.active_llm(), &self.world)));
             messages.extend(self.model_answer());
         }
-        self.respond(messages)
+        TurnResponse { echo: Some(echo), ..self.respond(messages) }
     }
 
     pub fn view(&self) -> GameView {
@@ -191,7 +194,7 @@ impl GameSession {
     }
 
     fn respond(&self, messages: Vec<ChatMessage>) -> TurnResponse {
-        TurnResponse { messages, state: self.view() }
+        TurnResponse { messages, state: self.view(), echo: None }
     }
 }
 
@@ -298,6 +301,16 @@ mod tests {
         let mock = MockLlmClient::new();
         mock.push_error(LlmError::Unavailable("off".into()));
         GameSession::from_world(world, Arc::new(mock))
+    }
+
+    #[test]
+    fn submit_echoes_the_interpreted_command_in_english() {
+        let mut s = offline(test_world());
+        assert_eq!(s.start().echo, None);
+        assert_eq!(s.submit("東へ").echo.as_deref(), Some("GO EAST"));
+        assert_eq!(s.submit("   ").echo, None);
+        let json = serde_json::to_value(s.submit("LOOK")).unwrap();
+        assert_eq!(json["echo"], "LOOK");
     }
 
     #[test]
