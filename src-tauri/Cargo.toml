@@ -16,3 +16,8 @@ tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+# macOS 27 の dyld は strip 済みの proc-macro dylib を
+# "mis-aligned LINKEDIT string pool" で拒否するため、ビルド時ツールは strip しない。
+[profile.release.build-override]
+strip = "none"
