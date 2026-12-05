@@ -4,7 +4,7 @@ APP_PATH := $(BUNDLE_DIR)/$(APP_NAME).app
 DMG_STAGING := src-tauri/target/dmg-staging
 DMG_PATH := $(APP_NAME).dmg
 
-.PHONY: dev test lint coverage build app dmg clean
+.PHONY: dev test test-live lint coverage build app dmg clean
 
 dev:
 	npm run tauri dev
@@ -12,6 +12,10 @@ dev:
 test:
 	cargo test --manifest-path src-tauri/Cargo.toml
 	npm test
+
+# 実機の fm を呼ぶテスト（sudo fm license の同意が必要）
+test-live:
+	cargo test --manifest-path src-tauri/Cargo.toml -- --ignored
 
 lint:
 	cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

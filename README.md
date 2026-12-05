@@ -37,6 +37,7 @@ make dmg    # 配布用ディスクイメージ (.dmg) の作成
 ```bash
 npm install
 make test       # Rust + TypeScript のユニットテスト
+make test-live  # 実機の fm を呼ぶテスト（規約同意が必要）
 make lint       # clippy + tsc
 make coverage   # Rust のカバレッジ (cargo-llvm-cov)
 make dev        # アプリを起動
