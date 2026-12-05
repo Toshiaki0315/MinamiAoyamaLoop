@@ -30,7 +30,7 @@
 - [x] ゴールできなかったとき（ターン切れ・死亡）に模範解答を表示
   - [x] BFS ソルバーに最短手順の復元 (`shortest_plan`) を追加し、エンジンで再生して脱出できることを検証
   - [x] 開始時のワールドから最短手順を入力可能なコマンド形式で「模範解答」バブルに表示（脱出時は非表示）
-- [ ] GUI のシード表示が 2^53 を超えると精度落ちする問題（`random_seed` を 53 ビットに制限するか文字列で渡す）
+- [x] GUI のシード表示が 2^53 を超えると精度落ちする問題（`random_seed` を `Number.MAX_SAFE_INTEGER` 以下の 53 ビットに制限）
 - [x] アドホック署名付き `.app` / `.dmg` ビルド確認
   - [x] `make app`: release ビルド・アドホック署名・`codesign --verify --deep --strict` 通過（arm64 / 最低 OS 27.0）
   - [x] macOS 27 の dyld が strip 済み proc-macro を拒否する問題を回避（`[profile.release.build-override] strip = "none"`）

@@ -49,9 +49,13 @@ impl AppState {
     }
 }
 
+/// Largest seed the GUI can show exactly (`Number.MAX_SAFE_INTEGER`).
+pub const MAX_SAFE_SEED: u64 = (1 << 53) - 1;
+
 pub fn random_seed() -> u64 {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-    nanos as u64 ^ u64::from(std::process::id()).rotate_left(32)
+    let mixed = nanos as u64 ^ u64::from(std::process::id()).rotate_left(32);
+    mixed & MAX_SAFE_SEED
 }
 
 #[cfg(test)]
@@ -97,6 +101,15 @@ mod tests {
         state.new_game(Some(1)).unwrap();
         state.new_game(Some(2)).unwrap();
         assert_eq!(state.view().unwrap().unwrap().seed, 2);
+    }
+
+    #[test]
+    fn random_seeds_fit_in_a_javascript_safe_integer() {
+        // The GUI shows the seed as a JS number; above 2^53 it loses digits.
+        for _ in 0..1000 {
+            assert!(random_seed() <= MAX_SAFE_SEED);
+        }
+        assert_eq!(MAX_SAFE_SEED, (1u64 << 53) - 1);
     }
 
     #[test]
