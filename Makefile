@@ -1,6 +1,8 @@
 APP_NAME := MinamiAoyamaLoop
 BUNDLE_DIR := src-tauri/target/release/bundle/macos
 APP_PATH := $(BUNDLE_DIR)/$(APP_NAME).app
+DMG_STAGING := src-tauri/target/dmg-staging
+DMG_PATH := $(APP_NAME).dmg
 
 .PHONY: dev test lint coverage build app dmg clean
 
@@ -25,10 +27,17 @@ app: build
 	codesign --force --deep --sign - "$(APP_PATH)"
 	@echo "Ad-hoc signed: $(APP_PATH)"
 
+# 署名済み .app と /Applications へのリンクを並べたフォルダから dmg を作る。
+# macOS 27 で非推奨になった hdiutil の代わりに diskutil image を使う。
 dmg: app
-	hdiutil create -volname "$(APP_NAME)" -srcfolder "$(APP_PATH)" -ov -format UDZO "$(APP_NAME).dmg"
-	@echo "Created DMG: $(APP_NAME).dmg"
+	rm -rf "$(DMG_STAGING)" "$(DMG_PATH)"
+	mkdir -p "$(DMG_STAGING)"
+	ditto "$(APP_PATH)" "$(DMG_STAGING)/$(APP_NAME).app"
+	ln -s /Applications "$(DMG_STAGING)/Applications"
+	diskutil image create from --format ULFO --volumeName "$(APP_NAME)" "$(DMG_STAGING)" "$(DMG_PATH)"
+	rm -rf "$(DMG_STAGING)"
+	@echo "Created DMG: $(DMG_PATH)"
 
 clean:
 	cargo clean --manifest-path src-tauri/Cargo.toml
-	rm -rf dist $(APP_NAME).dmg
+	rm -rf dist $(DMG_PATH)
