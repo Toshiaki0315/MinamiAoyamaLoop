@@ -104,7 +104,11 @@ fn event_terms(world: &GameWorld, event: &GameEvent) -> Vec<String> {
         | GameEvent::AlreadyOpened { feature }
         | GameEvent::Locked { feature }
         | GameEvent::CannotTake { feature }
+        | GameEvent::Blocked { feature, .. }
+        | GameEvent::WrongCode { feature, .. }
         | GameEvent::Escaped { feature } => vec![feature_name(world, feature)],
+        GameEvent::Cleared { feature, item } => vec![feature_name(world, feature), world.item_name(item)],
+        GameEvent::Combined { product, .. } => vec![world.item_name(product)],
         GameEvent::InspectedItem { item } | GameEvent::Taken { item } => vec![world.item_name(item)],
         GameEvent::Ambushed { threat, .. } => vec![threat.clone()],
         GameEvent::Opened { feature, revealed, .. } => {
@@ -610,4 +614,21 @@ mod tests {
         w.status = GameStatus::OutOfTurns;
         assert!(!narrate_ending(None, &w).is_empty());
     }
+
+    #[test]
+    fn new_puzzle_events_require_their_names() {
+        let mut w = test_world();
+        w.rooms[0].features.push(guard("dog", "番犬", Direction::East, "sausage"));
+        w.items.insert("sausage".into(), item("sausage", "ソーセージ"));
+        w.items.insert("flashlight".into(), item("flashlight", "懐中電灯"));
+        let required = |event: GameEvent| turn_rules(&w, &[event]).required;
+        assert_eq!(required(GameEvent::Blocked { feature: "dog".into(), direction: Direction::East }), vec!["番犬"]);
+        assert_eq!(required(GameEvent::Cleared { feature: "dog".into(), item: "sausage".into() }), vec!["番犬", "ソーセージ"]);
+        assert_eq!(
+            required(GameEvent::Combined { item: "a".into(), with: "b".into(), product: "flashlight".into() }),
+            vec!["懐中電灯"]
+        );
+        assert_eq!(required(GameEvent::WrongCode { feature: "desk".into(), code: "1234".into() }), vec!["机"]);
+    }
+
 }

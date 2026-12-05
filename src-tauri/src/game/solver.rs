@@ -2,7 +2,7 @@
 //! measures the minimum number of turns needed ("par").
 
 use super::command::{Action, Command};
-use super::model::{Direction, FeatureId, FeatureKind, GameWorld, ItemId, RoomId};
+use super::model::{Direction, FeatureId, FeatureKind, GameWorld, ItemId, Lock, RoomId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// One turn-consuming action of an optimal solution.
@@ -11,7 +11,13 @@ pub enum Step {
     Move { direction: Direction, to: RoomId },
     /// Inspect an unlocked container, or use `with` on a locked one.
     Open { feature: FeatureId, with: Option<ItemId> },
+    /// Type `code` into a keypad lock.
+    EnterCode { feature: FeatureId, code: String },
     Take { item: ItemId },
+    /// Use `item` on `with` to make `product`.
+    Combine { item: ItemId, with: ItemId, product: ItemId },
+    /// Hand `item` to the guard `feature`.
+    Give { feature: FeatureId, item: ItemId },
     /// Use `key` on the exit.
     Escape { feature: FeatureId, key: ItemId },
 }
@@ -23,7 +29,10 @@ impl Step {
             Step::Move { direction, .. } => Command::new(Action::Move).with_target(direction.key()),
             Step::Open { feature, with: None } => Command::new(Action::Inspect).with_target(feature),
             Step::Open { feature, with: Some(tool) } => Command::new(Action::Use).with_item(tool).with_target(feature),
+            Step::EnterCode { feature, code } => Command::new(Action::Enter).with_code(code).with_target(feature),
             Step::Take { item } => Command::new(Action::Take).with_target(item),
+            Step::Combine { item, with, .. } => Command::new(Action::Use).with_item(item).with_target(with),
+            Step::Give { feature, item } => Command::new(Action::Use).with_item(item).with_target(feature),
             Step::Escape { feature, key } => Command::new(Action::Use).with_item(key).with_target(feature),
         }
     }
@@ -71,25 +80,65 @@ pub fn shortest_solution(world: &GameWorld) -> Option<u32> {
     shortest_plan(world).map(|plan| plan.len() as u32)
 }
 
+/// Bit sets over the [`Index`]: items held, containers opened / guards
+/// cleared (`done`), and items given away or combined (`used`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct State {
     location: RoomId,
     inventory: u64,
-    opened: u64,
+    done: u64,
+    used: u64,
+}
+
+impl State {
+    fn holds(&self, bit: usize) -> bool {
+        self.inventory & (1 << bit) != 0
+    }
+
+    fn holds_all(&self, mask: u64) -> bool {
+        self.inventory & mask == mask
+    }
+
+    fn is_done(&self, bit: usize) -> bool {
+        self.done & (1 << bit) != 0
+    }
+
+    /// Gives up the items in `mask` (handed over or combined).
+    fn spend(self, mask: u64) -> State {
+        State { inventory: self.inventory & !mask, used: self.used | mask, ..self }
+    }
+}
+
+enum LockInfo {
+    None,
+    Item(usize),
+    Code { code: String, clues: u64 },
 }
 
 struct ContainerInfo {
     room: RoomId,
     feature: FeatureId,
     contents: Vec<usize>,
-    required: Option<usize>,
+    lock: LockInfo,
     initially_opened: bool,
 }
 
-/// Bit indices for items and containers so a state fits in a few integers.
+struct GuardInfo {
+    room: RoomId,
+    feature: FeatureId,
+    direction: Direction,
+    wants: usize,
+    initially_cleared: bool,
+}
+
+/// Bit indices for items, containers and guards so a state fits in a few
+/// integers. Guards' `done` bits follow the containers'.
 struct Index {
     items: Vec<ItemId>,
     containers: Vec<ContainerInfo>,
+    guards: Vec<GuardInfo>,
+    /// `(part, part, product)` bits for every recipe.
+    recipes: Vec<(usize, usize, usize)>,
     /// `(room, required item bit, feature id)` for every exit.
     exits: Vec<(RoomId, usize, FeatureId)>,
 }
@@ -98,30 +147,56 @@ impl Index {
     fn build(world: &GameWorld) -> Self {
         let items: Vec<ItemId> = world.items.keys().cloned().collect();
         let bit = |id: &ItemId| items.iter().position(|i| i == id);
-        let mut containers = Vec::new();
-        let mut exits = Vec::new();
+        let mask = |ids: &[ItemId]| ids.iter().filter_map(bit).fold(0u64, |acc, b| acc | (1 << b));
+        let mut index = Self { items: items.clone(), containers: vec![], guards: vec![], recipes: vec![], exits: vec![] };
         for room in &world.rooms {
             for feature in &room.features {
                 match &feature.kind {
-                    FeatureKind::Container { contents, required_item, opened } => {
-                        containers.push(ContainerInfo {
+                    FeatureKind::Container { contents, lock, opened } => {
+                        let lock = match lock {
+                            Lock::None => Some(LockInfo::None),
+                            Lock::Item { item } => bit(item).map(LockInfo::Item),
+                            Lock::Code { code, clues } => Some(LockInfo::Code { code: code.clone(), clues: mask(clues) }),
+                        };
+                        let Some(lock) = lock else { continue };
+                        index.containers.push(ContainerInfo {
                             room: room.id,
                             feature: feature.id.clone(),
                             contents: contents.iter().filter_map(bit).collect(),
-                            required: required_item.as_ref().and_then(bit),
+                            lock,
                             initially_opened: *opened,
+                        });
+                    }
+                    FeatureKind::Guard { direction, wants, cleared, .. } => {
+                        let Some(wants) = bit(wants) else { continue };
+                        index.guards.push(GuardInfo {
+                            room: room.id,
+                            feature: feature.id.clone(),
+                            direction: *direction,
+                            wants,
+                            initially_cleared: *cleared,
                         });
                     }
                     FeatureKind::Exit { required_item } => {
                         if let Some(b) = bit(required_item) {
-                            exits.push((room.id, b, feature.id.clone()));
+                            index.exits.push((room.id, b, feature.id.clone()));
                         }
                     }
                     _ => {}
                 }
             }
         }
-        Self { items, containers, exits }
+        for recipe in &world.recipes {
+            let [a, b] = &recipe.parts;
+            if let (Some(a), Some(b), Some(p)) = (bit(a), bit(b), bit(&recipe.product)) {
+                index.recipes.push((a, b, p));
+            }
+        }
+        index
+    }
+
+    fn guard_bit(&self, guard: usize) -> usize {
+        self.containers.len() + guard
     }
 
     fn initial_state(&self, world: &GameWorld) -> State {
@@ -131,35 +206,24 @@ impl Index {
             .iter()
             .filter_map(|id| self.items.iter().position(|i| i == id))
             .fold(0, |acc, b| acc | (1 << b));
-        let opened = self
-            .containers
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.initially_opened)
-            .fold(0, |acc, (i, _)| acc | (1 << i));
-        State { location: world.player.location, inventory, opened }
+        let opened = self.containers.iter().enumerate().filter(|(_, c)| c.initially_opened).map(|(i, _)| i);
+        let cleared = self.guards.iter().enumerate().filter(|(_, g)| g.initially_cleared).map(|(i, _)| self.guard_bit(i));
+        let done = opened.chain(cleared).fold(0, |acc, b| acc | (1 << b));
+        State { location: world.player.location, inventory, done, used: 0 }
     }
 
     fn escape_step(&self, state: State) -> Option<Step> {
         self.exits
             .iter()
-            .find(|(room, key, _)| *room == state.location && state.inventory & (1 << key) != 0)
+            .find(|(room, key, _)| *room == state.location && state.holds(*key))
             .map(|(_, key, feature)| Step::Escape { feature: feature.clone(), key: self.items[*key].clone() })
     }
 
     fn successors(&self, world: &GameWorld, state: State) -> Vec<(State, Step)> {
-        let mut next = Vec::new();
-        for (&direction, &to) in &world.rooms[state.location].exits {
-            next.push((State { location: to, ..state }, Step::Move { direction, to }));
-        }
-        for i in self.openable(state).collect::<Vec<_>>() {
-            let container = &self.containers[i];
-            let step = Step::Open {
-                feature: container.feature.clone(),
-                with: container.required.map(|b| self.items[b].clone()),
-            };
-            next.push((State { opened: state.opened | (1 << i), ..state }, step));
-        }
+        let mut next = self.moves(world, state);
+        next.extend(self.openings(state));
+        next.extend(self.gifts(state));
+        next.extend(self.combinations(state));
         for b in self.takeable(world, state) {
             let step = Step::Take { item: self.items[b].clone() };
             next.push((State { inventory: state.inventory | (1 << b), ..state }, step));
@@ -167,12 +231,68 @@ impl Index {
         next
     }
 
-    fn openable(&self, state: State) -> impl Iterator<Item = usize> + '_ {
-        self.containers.iter().enumerate().filter_map(move |(i, c)| {
-            let closed = state.opened & (1 << i) == 0;
-            let unlocked = c.required.is_none_or(|r| state.inventory & (1 << r) != 0);
-            (c.room == state.location && closed && unlocked).then_some(i)
+    fn moves(&self, world: &GameWorld, state: State) -> Vec<(State, Step)> {
+        world.rooms[state.location]
+            .exits
+            .iter()
+            .filter(|(direction, _)| !self.blocked(state, **direction))
+            .map(|(&direction, &to)| (State { location: to, ..state }, Step::Move { direction, to }))
+            .collect()
+    }
+
+    fn blocked(&self, state: State, direction: Direction) -> bool {
+        self.guards.iter().enumerate().any(|(i, g)| {
+            g.room == state.location && g.direction == direction && !state.is_done(self.guard_bit(i))
         })
+    }
+
+    fn openings(&self, state: State) -> Vec<(State, Step)> {
+        let mut next = Vec::new();
+        for (i, c) in self.containers.iter().enumerate() {
+            if c.room != state.location || state.is_done(i) {
+                continue;
+            }
+            let feature = c.feature.clone();
+            let step = match &c.lock {
+                LockInfo::None => Step::Open { feature, with: None },
+                LockInfo::Item(b) if state.holds(*b) => Step::Open { feature, with: Some(self.items[*b].clone()) },
+                LockInfo::Code { code, clues } if state.holds_all(*clues) => Step::EnterCode { feature, code: code.clone() },
+                _ => continue,
+            };
+            next.push((State { done: state.done | (1 << i), ..state }, step));
+        }
+        next
+    }
+
+    fn gifts(&self, state: State) -> Vec<(State, Step)> {
+        let mut next = Vec::new();
+        for (i, g) in self.guards.iter().enumerate() {
+            let bit = self.guard_bit(i);
+            if g.room != state.location || state.is_done(bit) || !state.holds(g.wants) {
+                continue;
+            }
+            let after = State { done: state.done | (1 << bit), ..state }.spend(1 << g.wants);
+            next.push((after, Step::Give { feature: g.feature.clone(), item: self.items[g.wants].clone() }));
+        }
+        next
+    }
+
+    fn combinations(&self, state: State) -> Vec<(State, Step)> {
+        let mut next = Vec::new();
+        for &(a, b, product) in &self.recipes {
+            if !state.holds(a) || !state.holds(b) {
+                continue;
+            }
+            let mut after = state.spend((1 << a) | (1 << b));
+            after.inventory |= 1 << product;
+            let step = Step::Combine {
+                item: self.items[a].clone(),
+                with: self.items[b].clone(),
+                product: self.items[product].clone(),
+            };
+            next.push((after, step));
+        }
+        next
     }
 
     fn takeable(&self, world: &GameWorld, state: State) -> Vec<usize> {
@@ -182,9 +302,10 @@ impl Index {
             .containers
             .iter()
             .enumerate()
-            .filter(|(i, c)| c.room == state.location && state.opened & (1 << i) != 0)
+            .filter(|(i, c)| c.room == state.location && state.is_done(*i))
             .flat_map(|(_, c)| c.contents.iter().copied());
-        loose.chain(revealed).filter(|b| state.inventory & (1 << b) == 0).collect()
+        let gone = state.inventory | state.used;
+        loose.chain(revealed).filter(|b| gone & (1 << b) == 0).collect()
     }
 }
 
@@ -234,6 +355,7 @@ pub(crate) mod fixtures {
             max_turns,
             status: GameStatus::Playing,
             ambush: None,
+            recipes: vec![],
         }
     }
 
@@ -247,10 +369,34 @@ pub(crate) mod fixtures {
             name,
             FeatureKind::Container {
                 contents: contents.iter().map(|c| c.to_string()).collect(),
-                required_item: required.map(Into::into),
+                lock: required.map_or(Lock::None, Lock::item),
                 opened: false,
             },
         )
+    }
+
+    /// A container opened by entering `code`; `clues` give the code away.
+    pub fn code_lock(id: &str, name: &str, contents: &[&str], code: &str, clues: &[&str]) -> Feature {
+        feature(
+            id,
+            name,
+            FeatureKind::Container {
+                contents: contents.iter().map(|c| c.to_string()).collect(),
+                lock: Lock::Code { code: code.into(), clues: clues.iter().map(|c| c.to_string()).collect() },
+                opened: false,
+            },
+        )
+    }
+
+    /// Someone blocking the way `direction` until given `wants`.
+    pub fn guard(id: &str, name: &str, direction: Direction, wants: &str) -> Feature {
+        let kind = FeatureKind::Guard {
+            direction,
+            wants: wants.into(),
+            cleared: false,
+            cleared_text: format!("{name}は道を空けた。"),
+        };
+        feature(id, name, kind)
     }
 }
 
@@ -258,6 +404,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use crate::game::model::Recipe;
 
     #[test]
     fn loose_key_then_walk_to_exit() {
@@ -367,6 +514,77 @@ mod tests {
             }
             assert_eq!(w.status, crate::game::model::GameStatus::Escaped, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn a_guard_must_be_given_its_item_before_passing() {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].features.push(guard("dog", "番犬", Direction::East, "sausage"));
+        rooms[0].items.push("sausage".into());
+        rooms[0].items.push("key".into());
+        rooms[1].features.push(exit("key"));
+        let w = world(rooms, vec![item("key", "鍵"), item("sausage", "ソーセージ")], 20);
+        let plan = shortest_plan(&w).expect("solvable");
+        assert_eq!(plan.len(), 5);
+        let give = plan.iter().position(|s| *s == Step::Give { feature: "dog".into(), item: "sausage".into() });
+        let walk = plan.iter().position(|s| matches!(s, Step::Move { .. }));
+        assert!(give.unwrap() < walk.unwrap());
+    }
+
+    #[test]
+    fn a_guard_without_its_item_blocks_the_escape() {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].features.push(guard("dog", "番犬", Direction::East, "sausage"));
+        rooms[0].items.push("key".into());
+        rooms[1].features.push(exit("key"));
+        rooms[1].items.push("sausage".into());
+        let w = world(rooms, vec![item("key", "鍵"), item("sausage", "ソーセージ")], 20);
+        assert_eq!(shortest_plan(&w), None);
+    }
+
+    #[test]
+    fn parts_must_be_combined_into_the_tool() {
+        let mut rooms = corridor(&["A"]);
+        rooms[0].items.extend(["battery".into(), "deadlight".into()]);
+        rooms[0].features.push(container("underfloor", "床下", &["key"], Some("flashlight")));
+        rooms[0].features.push(exit("key"));
+        let items = ["key", "battery", "deadlight", "flashlight"].map(|i| item(i, i)).to_vec();
+        let mut w = world(rooms, items, 20);
+        w.recipes.push(Recipe::new("battery", "deadlight", "flashlight"));
+        let plan = shortest_plan(&w).expect("solvable");
+        // take, take, combine, open, take key, escape
+        assert_eq!(plan.len(), 6);
+        assert!(plan.iter().any(|s| matches!(s, Step::Combine { product, .. } if product == "flashlight")));
+    }
+
+    #[test]
+    fn a_code_lock_needs_its_clues_read_first() {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].features.push(code_lock("safe", "金庫", &["key"], "2985", &["cipher"]));
+        rooms[0].features.push(exit("key"));
+        rooms[1].items.push("cipher".into());
+        let w = world(rooms, vec![item("key", "鍵"), item("cipher", "暗号メモ")], 20);
+        assert_eq!(
+            shortest_plan(&w),
+            Some(vec![
+                Step::Move { direction: Direction::East, to: 1 },
+                Step::Take { item: "cipher".into() },
+                Step::Move { direction: Direction::West, to: 0 },
+                Step::EnterCode { feature: "safe".into(), code: "2985".into() },
+                Step::Take { item: "key".into() },
+                Step::Escape { feature: "door".into(), key: "key".into() },
+            ])
+        );
+    }
+
+    #[test]
+    fn new_steps_map_to_engine_commands() {
+        let give = Step::Give { feature: "dog".into(), item: "sausage".into() };
+        assert_eq!(give.command(), Command::new(Action::Use).with_item("sausage").with_target("dog"));
+        let combine = Step::Combine { item: "battery".into(), with: "deadlight".into(), product: "flashlight".into() };
+        assert_eq!(combine.command(), Command::new(Action::Use).with_item("battery").with_target("deadlight"));
+        let enter = Step::EnterCode { feature: "safe".into(), code: "2985".into() };
+        assert_eq!(enter.command(), Command::new(Action::Enter).with_code("2985").with_target("safe"));
     }
 
     #[test]

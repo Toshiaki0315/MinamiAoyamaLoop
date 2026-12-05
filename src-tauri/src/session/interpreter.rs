@@ -8,6 +8,9 @@ use crate::llm::{LlmClient, LlmError, LlmRequest};
 pub const INTERPRETER_INSTRUCTIONS: &str = "あなたはレトロなテキストアドベンチャーのコマンド解析器です。\
 プレイヤーの入力（日本語、または LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR のような英語）を、指定された JSON スキーマに沿って1つのコマンドに変換してください。\
 target と item には、候補リストにある ID をそのまま使ってください。\
+番人に物を渡す（「ソーセージを番犬に渡す」）は use で、item に渡す物、target に番人を入れます。\
+所持品どうしを組み合わせる（「乾電池を懐中電灯と組み合わせる」）も use で、item と target に所持品の ID を入れます。\
+番号を入力する（「金庫に2985と入力」「ENTER 2985」）は enter で、code に数字、target に入力先を入れます。\
 移動の target は north / east / south / west のいずれかです。\
 解釈できない場合は action を unknown にしてください。";
 
@@ -71,9 +74,12 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
         return Interpretation::Fallback(offline());
     };
     let command = sanitize(command, world);
+    if command.action == Action::Enter && command.code.is_none() {
+        return Interpretation::Fallback(offline());
+    }
     if is_move_without_direction(&command) {
         let rescued = offline();
-        if rescued.action == Action::Move && !is_move_without_direction(&rescued) {
+        if is_clear_reading(&rescued) {
             return Interpretation::Fallback(rescued);
         }
     }
@@ -85,6 +91,16 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
         return Interpretation::Llm(command);
     }
     Interpretation::Fallback(rescued)
+}
+
+/// A rule-based reading backed by an explicit word: a direction, or a verb
+/// such as 押す / 取る / 入力 (a bare object name only gives inspect).
+fn is_clear_reading(command: &Command) -> bool {
+    match command.action {
+        Action::Move => !is_move_without_direction(command),
+        Action::Use | Action::Take | Action::Enter => true,
+        _ => false,
+    }
 }
 
 /// fm sometimes puts an object in the room as the target of a move.
@@ -100,7 +116,7 @@ pub fn sanitize(command: Command, world: &GameWorld) -> Command {
     match command.action {
         Action::Use => sanitize_use(item, target, world),
         Action::Take => sanitize_take(item, target, world),
-        action => Command { action, target, item: None },
+        action => Command { action, target, item: None, code: command.code },
     }
 }
 
@@ -126,13 +142,13 @@ fn is_held(world: &GameWorld, query: &str) -> bool {
 /// `item` naming something in the room (a button) is really the target.
 fn sanitize_use(item: Option<String>, target: Option<String>, world: &GameWorld) -> Command {
     let Some(item) = item else {
-        return Command { action: Action::Use, target, item: None };
+        return Command { target, ..Command::new(Action::Use) };
     };
     let names_feature = feature_here(world, &item).is_some() && !is_held(world, &item);
     if !names_feature {
-        return Command { action: Action::Use, target, item: Some(item) };
+        return Command { target, item: Some(item), ..Command::new(Action::Use) };
     }
-    Command { action: Action::Use, target: target.or(Some(item)), item: None }
+    Command { target: target.or(Some(item)), ..Command::new(Action::Use) }
 }
 
 /// "Put the coin into the locker" sometimes comes back as take.
@@ -140,9 +156,9 @@ fn sanitize_take(item: Option<String>, target: Option<String>, world: &GameWorld
     let puts_held_item = item.as_deref().is_some_and(|i| is_held(world, i))
         && target.as_deref().is_some_and(|t| feature_here(world, t).is_some());
     if puts_held_item {
-        return Command { action: Action::Use, target, item };
+        return Command { target, item, ..Command::new(Action::Use) };
     }
-    Command { action: Action::Take, target, item: None }
+    Command { target, ..Command::new(Action::Take) }
 }
 
 /// Rule-based parsing only.
@@ -205,6 +221,14 @@ mod tests {
         let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
         let got = interpret(&llm, &test_world(), "東へ行く");
         assert_eq!(got, Interpretation::Fallback(Command::new(Action::Move).with_target("east")));
+    }
+
+    #[test]
+    fn move_toward_an_object_that_was_pushed_is_read_as_use() {
+        // Seen with the real fm: 「赤いボタンを押す」 → {"action":"move","target":"redbutton"}.
+        let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "机を押す");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Use).with_target("desk")));
     }
 
     #[test]
@@ -387,4 +411,86 @@ mod tests {
             assert!(events.iter().any(expected), "{input}: {interpretation:?} -> {events:?}");
         }
     }
+
+    /// ロビー with a watchdog blocking the way east and a keypad safe; the
+    /// player holds a sausage, a battery and a dead flashlight.
+    fn puzzle_lobby() -> GameWorld {
+        use crate::game::model::Recipe;
+        let mut rooms = corridor(&["ロビー", "事務室"]);
+        let mut dog = guard("watchdog", "番犬", Direction::East, "sausage");
+        dog.aliases = vec!["犬".into(), "いぬ".into()];
+        rooms[0].features.push(dog);
+        rooms[0].features.push(code_lock("safe", "金庫", &["key"], "2985", &[]));
+        let mut sausage = item("sausage", "魚肉ソーセージ");
+        sausage.aliases = vec!["ソーセージ".into()];
+        let mut battery = item("battery", "乾電池");
+        battery.aliases = vec!["電池".into()];
+        let items = vec![sausage, battery, item("deadlight", "電池切れの懐中電灯"), item("flashlight", "懐中電灯"), item("key", "鍵")];
+        let mut w = world(rooms, items, 10);
+        w.player.inventory = vec!["sausage".into(), "battery".into(), "deadlight".into()];
+        w.recipes.push(Recipe::new("battery", "deadlight", "flashlight"));
+        w
+    }
+
+    #[test]
+    #[ignore = "requires macOS 27 fm with the license agreed"]
+    fn live_fm_reads_gifts_codes_and_combining() {
+        use crate::game::engine::{apply, GameEvent};
+        use crate::llm::fm::FmClient;
+        type Expect = fn(&GameEvent) -> bool;
+        let llm = FmClient::system();
+        let cleared: Expect = |e| matches!(e, GameEvent::Cleared { .. });
+        let opened: Expect = |e| matches!(e, GameEvent::Opened { feature, .. } if feature == "safe");
+        let combined: Expect = |e| matches!(e, GameEvent::Combined { .. });
+        let cases: [(&str, Expect); 7] = [
+            ("魚肉ソーセージを番犬に渡す", cleared),
+            ("犬にソーセージをやる", cleared),
+            ("GIVE SAUSAGE TO DOG", cleared),
+            ("金庫に2985と入力する", opened),
+            ("ENTER 2985", opened),
+            ("乾電池を懐中電灯に入れる", combined),
+            ("電池切れの懐中電灯と乾電池を組み合わせる", combined),
+        ];
+        let mut failures = Vec::new();
+        for (input, expected) in cases {
+            let mut w = puzzle_lobby();
+            let interpretation = interpret(&llm, &w, input);
+            assert!(!matches!(interpretation, Interpretation::Unavailable { .. }), "{input}: {interpretation:?}");
+            let events = apply(&mut w, interpretation.command()).events;
+            println!("{input} => {interpretation:?} -> {events:?}");
+            if !events.iter().any(expected) {
+                failures.push(input);
+            }
+        }
+        assert!(failures.is_empty(), "misread: {failures:?}");
+    }
+
+    #[test]
+    fn instructions_cover_codes_gifts_and_combining() {
+        assert!(INTERPRETER_INSTRUCTIONS.contains("enter"));
+        assert!(INTERPRETER_INSTRUCTIONS.contains("code"));
+        assert!(INTERPRETER_INSTRUCTIONS.contains("渡す"));
+        assert!(INTERPRETER_INSTRUCTIONS.contains("組み合わせ"));
+    }
+
+    #[test]
+    fn llm_code_entries_keep_their_code() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses([r#"{"action":"enter","target":"desk","code":"2985"}"#]);
+        assert_eq!(
+            interpret(&llm, &w, "机に2985と入力"),
+            Interpretation::Llm(Command::new(Action::Enter).with_code("2985").with_target("desk"))
+        );
+    }
+
+    #[test]
+    fn a_code_entry_without_a_code_is_read_from_the_input() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses([r#"{"action":"enter","target":"desk"}"#]);
+        assert_eq!(
+            interpret(&llm, &w, "机に2985と入力"),
+            Interpretation::Fallback(Command::new(Action::Enter).with_code("2985").with_target("desk"))
+        );
+    }
+
 }

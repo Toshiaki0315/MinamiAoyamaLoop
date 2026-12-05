@@ -7,6 +7,8 @@ use crate::game::model::*;
 use crate::game::solver::Step;
 
 pub const HELP_TEXT: &str = "自由な日本語で行動を入力できます。例:「北へ行く」「机を調べる」「鍵を取る」「鍵を扉に使う」「持ち物」「まわりを見る」。\
+道具は組み合わせられることがあり（「乾電池を懐中電灯と組み合わせる」）、番人には物を渡せます（「ソーセージを番犬に渡す」）。\
+番号の錠には「金庫に1985と入力」のように入力します。\
 英語の LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR / INVENTORY も通じます。\
 移動・調べる・取る・使うは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
 
@@ -43,13 +45,31 @@ pub(crate) fn feature_name(world: &GameWorld, id: &str) -> String {
 }
 
 fn feature_description(world: &GameWorld, id: &str) -> String {
-    world
-        .rooms
-        .iter()
-        .flat_map(|r| &r.features)
-        .find(|f| f.id == id)
-        .map(|f| f.description.clone())
-        .unwrap_or_default()
+    let Some(feature) = find_feature(world, id) else {
+        return String::new();
+    };
+    match &feature.kind {
+        FeatureKind::Guard { direction, cleared: false, .. } => {
+            format!("{}{}への道を塞いでいる。", feature.description, direction.label())
+        }
+        FeatureKind::Guard { cleared: true, .. } => format!("{}もう道を塞いではいない。", feature.description),
+        _ => feature.description.clone(),
+    }
+}
+
+fn find_feature<'a>(world: &'a GameWorld, id: &str) -> Option<&'a Feature> {
+    world.rooms.iter().flat_map(|r| &r.features).find(|f| f.id == id)
+}
+
+fn is_code_lock(world: &GameWorld, id: &str) -> bool {
+    find_feature(world, id).is_some_and(|f| matches!(f.kind, FeatureKind::Container { lock: Lock::Code { .. }, .. }))
+}
+
+fn cleared_text(world: &GameWorld, id: &str) -> String {
+    match find_feature(world, id).map(|f| &f.kind) {
+        Some(FeatureKind::Guard { cleared_text, .. }) => cleared_text.clone(),
+        _ => String::new(),
+    }
 }
 
 fn item_names(world: &GameWorld, ids: &[ItemId]) -> String {
@@ -78,11 +98,37 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
             format!("{}はもう開いている。これ以上は何もない。", feature_name(world, feature))
         }
         GameEvent::Locked { feature } => format!(
-            "{}は開かない。{}何かが必要なようだ。",
+            "{}は開かない。{}{}",
             feature_name(world, feature),
-            feature_description(world, feature)
+            feature_description(world, feature),
+            if is_code_lock(world, feature) { "番号が分かれば開きそうだ。" } else { "何かが必要なようだ。" }
         ),
-        GameEvent::Taken { item } => format!("{}を手に取った。", world.item_name(item)),
+        GameEvent::Blocked { feature, direction } => format!(
+            "{}が{}への道を塞いでいて、通れない。{}",
+            feature_name(world, feature),
+            direction.label(),
+            find_feature(world, feature).map(|f| f.description.clone()).unwrap_or_default()
+        ),
+        GameEvent::Cleared { feature, item } => format!(
+            "{}を{}に渡した。{}",
+            world.item_name(item),
+            feature_name(world, feature),
+            cleared_text(world, feature)
+        ),
+        GameEvent::Combined { item, with, product } => format!(
+            "{}と{}を組み合わせて、{}を作った。",
+            world.item_name(item),
+            world.item_name(with),
+            world.item_name(product)
+        ),
+        GameEvent::WrongCode { feature, code } => {
+            format!("{}に「{code}」と入力したが、開かない。番号が違うようだ。", feature_name(world, feature))
+        }
+        GameEvent::NoCodeLock => "ここには番号を入力できる物がない。".to_string(),
+        GameEvent::Taken { item } => {
+            let description = world.item(item).map(|i| i.description.clone()).unwrap_or_default();
+            format!("{}を手に取った。{description}", world.item_name(item))
+        }
         GameEvent::AlreadyHeld { item } => format!("{}はもう持っている。", world.item_name(item)),
         GameEvent::CannotTake { feature } => format!("{}は持ち運べない。", feature_name(world, feature)),
         GameEvent::NotFound { target: Some(t) } => format!("ここに「{t}」は見当たらない。"),
@@ -203,6 +249,13 @@ pub fn command_echo(world: &GameWorld, command: &Command) -> String {
             (Some(one), None) | (None, Some(one)) => format!("USE {one}"),
             (None, None) => "USE".to_string(),
         },
+        Action::Enter => {
+            let code = command.code.as_deref().map_or("?".to_string(), crate::game::engine::ascii_digits);
+            match name(&command.target) {
+                Some(target) => format!("ENTER {code} ON {target}"),
+                None => format!("ENTER {code}"),
+            }
+        }
     }
 }
 
@@ -237,7 +290,14 @@ fn step_command(world: &GameWorld, step: &Step) -> String {
         Step::Open { feature, with: Some(tool) } => {
             format!("{}を{}に使う", world.item_name(tool), feature_name(world, feature))
         }
+        Step::EnterCode { feature, code } => format!("{}に「{code}」と入力する", feature_name(world, feature)),
         Step::Take { item } => format!("{}を取る", world.item_name(item)),
+        Step::Combine { item, with, .. } => {
+            format!("{}を{}と組み合わせる", world.item_name(item), world.item_name(with))
+        }
+        Step::Give { feature, item } => {
+            format!("{}を{}に渡す", world.item_name(item), feature_name(world, feature))
+        }
         Step::Escape { feature, key } => {
             format!("{}を{}に使う", world.item_name(key), feature_name(world, feature))
         }
@@ -437,4 +497,81 @@ mod tests {
 6. 鍵を扉に使う"
         );
     }
+
+    /// Lobby(0) -- Office(1): a watchdog blocks the way east; a keypad safe.
+    fn puzzle_world() -> GameWorld {
+        let mut rooms = corridor(&["ロビー", "事務室"]);
+        let mut dog = guard("dog", "番犬", Direction::East, "sausage");
+        dog.description = "腹を空かせた番犬。".into();
+        if let FeatureKind::Guard { cleared_text, .. } = &mut dog.kind {
+            *cleared_text = "番犬は尻尾を振って道を空けた。".into();
+        }
+        rooms[0].features.push(dog);
+        rooms[0].features.push(code_lock("safe", "金庫", &["key"], "2985", &["cipher"]));
+        let mut cipher = item("cipher", "暗号メモ");
+        cipher.description = "「B・I・H・E」と書かれている。".into();
+        let items = vec![item("key", "鍵"), item("sausage", "ソーセージ"), cipher, item("battery", "乾電池"), item("deadlight", "電池切れの懐中電灯"), item("flashlight", "懐中電灯")];
+        world(rooms, items, 10)
+    }
+
+    fn line(w: &GameWorld, event: GameEvent) -> String {
+        fact_lines(w, &[event]).join("")
+    }
+
+    #[test]
+    fn picking_something_up_reads_it() {
+        let w = puzzle_world();
+        assert_eq!(line(&w, GameEvent::Taken { item: "cipher".into() }), "暗号メモを手に取った。「B・I・H・E」と書かれている。");
+    }
+
+    #[test]
+    fn guards_say_which_way_they_block_and_how_they_step_aside() {
+        let w = puzzle_world();
+        assert_eq!(line(&w, GameEvent::InspectedFeature { feature: "dog".into() }), "番犬を調べた。腹を空かせた番犬。東への道を塞いでいる。");
+        assert_eq!(
+            line(&w, GameEvent::Blocked { feature: "dog".into(), direction: Direction::East }),
+            "番犬が東への道を塞いでいて、通れない。腹を空かせた番犬。"
+        );
+        assert_eq!(
+            line(&w, GameEvent::Cleared { feature: "dog".into(), item: "sausage".into() }),
+            "ソーセージを番犬に渡した。番犬は尻尾を振って道を空けた。"
+        );
+    }
+
+    #[test]
+    fn combining_and_codes_have_their_own_lines() {
+        let w = puzzle_world();
+        assert_eq!(
+            line(&w, GameEvent::Combined { item: "battery".into(), with: "deadlight".into(), product: "flashlight".into() }),
+            "乾電池と電池切れの懐中電灯を組み合わせて、懐中電灯を作った。"
+        );
+        assert!(line(&w, GameEvent::Locked { feature: "safe".into() }).contains("番号が分かれば"));
+        assert!(line(&w, GameEvent::WrongCode { feature: "safe".into(), code: "1234".into() }).contains("「1234」"));
+        assert!(line(&w, GameEvent::NoCodeLock).contains("番号を入力できる物がない"));
+    }
+
+    #[test]
+    fn model_answer_and_echo_cover_the_new_puzzles() {
+        let w = puzzle_world();
+        let plan = [
+            Step::Give { feature: "dog".into(), item: "sausage".into() },
+            Step::Combine { item: "battery".into(), with: "deadlight".into(), product: "flashlight".into() },
+            Step::EnterCode { feature: "safe".into(), code: "2985".into() },
+        ];
+        let answer = model_answer(&w, &plan);
+        assert!(answer.contains("1. ソーセージを番犬に渡す"));
+        assert!(answer.contains("2. 乾電池を電池切れの懐中電灯と組み合わせる"));
+        assert!(answer.contains("3. 金庫に「2985」と入力する"));
+        use crate::game::command::{Action, Command};
+        assert_eq!(command_echo(&w, &Command::new(Action::Enter).with_code("２９８５").with_target("safe")), "ENTER 2985 ON 金庫");
+        assert_eq!(command_echo(&w, &Command::new(Action::Enter)), "ENTER ?");
+    }
+
+    #[test]
+    fn help_explains_the_new_puzzles() {
+        assert!(HELP_TEXT.contains("組み合わせ"));
+        assert!(HELP_TEXT.contains("渡す"));
+        assert!(HELP_TEXT.contains("入力"));
+    }
+
 }

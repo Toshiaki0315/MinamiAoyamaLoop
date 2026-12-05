@@ -78,11 +78,33 @@ pub struct Item {
     pub description: String,
 }
 
+/// What it takes to open a container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Lock {
+    /// Opens when inspected.
+    None,
+    /// Opens when `item` is used on it.
+    Item { item: ItemId },
+    /// Opens when `code` is entered. `clues` are the items that give it away;
+    /// the solver insists on reading them, the engine only checks the code.
+    Code { code: String, clues: Vec<ItemId> },
+}
+
+impl Lock {
+    pub fn item(id: impl Into<ItemId>) -> Lock {
+        Lock::Item { item: id.into() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum FeatureKind {
-    /// Holds items. Locked containers open when `required_item` is used on them.
-    Container { contents: Vec<ItemId>, required_item: Option<ItemId>, opened: bool },
+    /// Holds items until opened.
+    Container { contents: Vec<ItemId>, lock: Lock, opened: bool },
+    /// Someone (a watchdog, a receptionist...) blocking the way `direction`
+    /// until given `wants`, which they keep.
+    Guard { direction: Direction, wants: ItemId, cleared: bool, cleared_text: String },
     /// The way out. Using `required_item` on it wins the game.
     Exit { required_item: ItemId },
     /// Touching it ends the game.
@@ -185,6 +207,34 @@ pub struct Ambush {
     pub triggered: bool,
 }
 
+/// Two held items that combine into a third ("battery + dead flashlight").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Recipe {
+    pub parts: [ItemId; 2],
+    pub product: ItemId,
+}
+
+impl Recipe {
+    pub fn new(a: impl Into<ItemId>, b: impl Into<ItemId>, product: impl Into<ItemId>) -> Recipe {
+        Recipe { parts: [a.into(), b.into()], product: product.into() }
+    }
+
+    /// True when `a` and `b` are this recipe's parts, in either order.
+    pub fn joins(&self, a: &str, b: &str) -> bool {
+        let [x, y] = &self.parts;
+        (x == a && y == b) || (x == b && y == a)
+    }
+
+    /// The other part, when `part` is one of them.
+    pub fn partner(&self, part: &str) -> Option<&ItemId> {
+        let [x, y] = &self.parts;
+        if x == part {
+            return Some(y);
+        }
+        (y == part).then_some(x)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GameWorld {
     pub seed: u64,
@@ -195,6 +245,7 @@ pub struct GameWorld {
     pub max_turns: u32,
     pub status: GameStatus,
     pub ambush: Option<Ambush>,
+    pub recipes: Vec<Recipe>,
 }
 
 impl GameWorld {
@@ -217,6 +268,10 @@ impl GameWorld {
 
     pub fn has_item(&self, id: &str) -> bool {
         self.player.inventory.iter().any(|i| i == id)
+    }
+
+    pub fn recipe(&self, a: &str, b: &str) -> Option<&Recipe> {
+        self.recipes.iter().find(|r| r.joins(a, b))
     }
 }
 
@@ -329,6 +384,17 @@ mod tests {
         assert!(style.contains("1980年代"));
         assert!(style.contains("パソコン雑誌"));
         assert!(style.contains("B級SF"));
+    }
+
+    #[test]
+    fn recipes_join_their_parts_in_either_order() {
+        let recipe = Recipe::new("battery", "deadlight", "flashlight");
+        assert!(recipe.joins("battery", "deadlight"));
+        assert!(recipe.joins("deadlight", "battery"));
+        assert!(!recipe.joins("battery", "battery"));
+        assert_eq!(recipe.partner("battery").map(String::as_str), Some("deadlight"));
+        assert_eq!(recipe.partner("deadlight").map(String::as_str), Some("battery"));
+        assert_eq!(recipe.partner("coin"), None);
     }
 
     #[test]

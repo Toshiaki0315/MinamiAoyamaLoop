@@ -14,18 +14,21 @@ pub enum Action {
     Inspect,
     Take,
     Use,
+    /// Enter a number into a keypad or dial.
+    Enter,
     Inventory,
     Help,
     Unknown,
 }
 
 impl Action {
-    pub const ALL: [Action; 8] = [
+    pub const ALL: [Action; 9] = [
         Action::Move,
         Action::Look,
         Action::Inspect,
         Action::Take,
         Action::Use,
+        Action::Enter,
         Action::Inventory,
         Action::Help,
         Action::Unknown,
@@ -38,6 +41,7 @@ impl Action {
             Action::Inspect => "inspect",
             Action::Take => "take",
             Action::Use => "use",
+            Action::Enter => "enter",
             Action::Inventory => "inventory",
             Action::Help => "help",
             Action::Unknown => "unknown",
@@ -53,11 +57,14 @@ pub struct Command {
     pub target: Option<String>,
     #[serde(default, deserialize_with = "empty_as_none")]
     pub item: Option<String>,
+    /// The number typed in by `enter`.
+    #[serde(default, deserialize_with = "empty_as_none")]
+    pub code: Option<String>,
 }
 
 impl Command {
     pub fn new(action: Action) -> Self {
-        Self { action, target: None, item: None }
+        Self { action, target: None, item: None, code: None }
     }
 
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
@@ -67,6 +74,11 @@ impl Command {
 
     pub fn with_item(mut self, item: impl Into<String>) -> Self {
         self.item = Some(item.into());
+        self
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
         self
     }
 }
@@ -93,7 +105,7 @@ pub fn intent_schema() -> Value {
             "action": {
                 "type": "string",
                 "enum": Action::ALL.map(Action::as_str),
-                "description": "move=移動, look=周囲を見る, inspect=調べる/開ける, take=取る, use=使う/押す, inventory=持ち物, help=ヘルプ, unknown=解釈不能"
+                "description": "move=移動, look=周囲を見る, inspect=調べる/開ける, take=取る, use=使う/押す/渡す/組み合わせる, enter=番号を入力する, inventory=持ち物, help=ヘルプ, unknown=解釈不能"
             },
             "target": {
                 "type": "string",
@@ -102,6 +114,10 @@ pub fn intent_schema() -> Value {
             "item": {
                 "type": "string",
                 "description": "use で使う所持品のID。不要なら空文字"
+            },
+            "code": {
+                "type": "string",
+                "description": "enter で入力する数字（例: 2985）。不要なら空文字"
             }
         },
         "required": ["action"],
@@ -130,7 +146,21 @@ pub fn parse_rule_based(input: &str, world: &GameWorld) -> Command {
         return Command::new(Action::Move).with_target(direction.key());
     }
     let entities = find_entities(&text, input, world);
+    if let Some(code) = find_code(input) {
+        return Command { target: first_of(&entities, EntityKind::Feature), ..Command::new(Action::Enter).with_code(code) };
+    }
     build_command(detect_verb(&text), &entities, contains_any(&text, LOOK_WORDS))
+}
+
+/// Shortest and longest digit runs read as a code to enter.
+const CODE_LENGTHS: std::ops::RangeInclusive<usize> = 3..=8;
+
+/// The first run of digits (ASCII or full-width) that looks like a code.
+fn find_code(input: &str) -> Option<String> {
+    input
+        .split(|c: char| !c.is_ascii_digit() && !('０'..='９').contains(&c))
+        .map(super::engine::ascii_digits)
+        .find(|run| CODE_LENGTHS.contains(&run.len()))
 }
 
 const INVENTORY_WORDS: &[&str] = &["もちもの", "持ち物", "所持品", "しょじひん", "inventory"];
@@ -147,7 +177,8 @@ const MOVE_SUFFIXES: &[&str] = &[
 const USE_WORDS: &[&str] = &[
     "つかう", "使う", "使っ", "つかっ", "使用", "use", "おす", "押す", "押し", "さわる", "触る",
     "ふれる", "触れ", "いれる", "入れる", "まわす", "回す", "さす", "差す", "挿す", "touch", "push",
-    "press",
+    "press", "わたす", "渡す", "渡し", "あげる", "与える", "あたえる", "食べさせ", "たべさせ",
+    "くみあわせ", "組み合わせ", "組合せ", "合成", "give", "feed", "combine",
 ];
 const TAKE_WORDS: &[&str] = &[
     "とる", "取る", "拾う", "ひろう", "てにいれる", "手に入れる", "もらう", "take", "get", "pick",
@@ -252,6 +283,7 @@ fn find_entities(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatch>
 const ENGLISH_STOP_WORDS: &[&str] = &[
     "the", "use", "take", "get", "pick", "open", "look", "examine", "check", "push", "press",
     "touch", "with", "into", "onto", "from", "inspect", "move", "walk", "north", "east", "south", "west",
+    "give", "feed", "combine", "enter", "type", "dial",
 ];
 
 /// Shortest English word that may stand for part of an id ("key" → "brasskey").
@@ -274,8 +306,11 @@ fn english_matches(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatc
     matches
 }
 
+/// Names of every feature and of every item that exists right now (held,
+/// on a floor or in a container): recipe products not yet made and things
+/// handed over never shadow what is really there.
 fn vocabulary(world: &GameWorld) -> Vec<(String, EntityKind, Vec<String>)> {
-    let items = world.items.values().map(|i| {
+    let items = world.items.values().filter(|i| exists(world, &i.id)).map(|i| {
         let names = [i.id.clone(), i.name.clone()].into_iter().chain(i.aliases.clone()).collect();
         (i.id.clone(), EntityKind::Item, names)
     });
@@ -286,21 +321,33 @@ fn vocabulary(world: &GameWorld) -> Vec<(String, EntityKind, Vec<String>)> {
     items.chain(features).collect()
 }
 
+fn exists(world: &GameWorld, id: &str) -> bool {
+    let contained = |f: &crate::game::model::Feature| {
+        matches!(&f.kind, crate::game::model::FeatureKind::Container { contents, .. } if contents.iter().any(|c| c == id))
+    };
+    world.has_item(id)
+        || world.rooms.iter().any(|r| r.items.iter().any(|i| i == id) || r.features.iter().any(contained))
+}
+
 fn first_of(entities: &[EntityMatch], kind: EntityKind) -> Option<String> {
     entities.iter().find(|e| e.kind == kind).map(|e| e.id.clone())
+}
+
+/// `USE item ON feature`, or `USE item ON item` to combine two held things.
+fn use_command(entities: &[EntityMatch]) -> Command {
+    let mut items = entities.iter().filter(|e| e.kind == EntityKind::Item).map(|e| e.id.clone());
+    let item = items.next();
+    let target = first_of(entities, EntityKind::Feature).or_else(|| items.next());
+    Command { item, target, ..Command::new(Action::Use) }
 }
 
 fn build_command(verb: Verb, entities: &[EntityMatch], mentions_surroundings: bool) -> Command {
     let first = entities.first().map(|e| e.id.clone());
     match verb {
-        Verb::Use => Command {
-            action: Action::Use,
-            item: first_of(entities, EntityKind::Item),
-            target: first_of(entities, EntityKind::Feature),
-        },
-        Verb::Take => Command { action: Action::Take, target: first, item: None },
+        Verb::Use => use_command(entities),
+        Verb::Take => Command { target: first, ..Command::new(Action::Take) },
         Verb::Inspect | Verb::None if first.is_some() => {
-            Command { action: Action::Inspect, target: first, item: None }
+            Command { target: first, ..Command::new(Action::Inspect) }
         }
         Verb::Inspect => Command::new(Action::Look),
         Verb::None if mentions_surroundings => Command::new(Action::Look),
@@ -316,10 +363,10 @@ mod tests {
 
     fn sample_world() -> GameWorld {
         let mut rooms = corridor(&["A", "B"]);
-        let mut desk = container("desk", "机", &["key"], None);
+        let mut desk = container("desk", "机", &["brasskey"], None);
         desk.aliases = vec!["つくえ".into()];
         rooms[0].features.push(desk);
-        let mut door = exit("key");
+        let mut door = exit("brasskey");
         door.aliases = vec!["とびら".into(), "ドア".into()];
         rooms[1].features.push(door);
         let mut trap = feature("redbutton", "赤いボタン", FeatureKind::Trap { cause: "x".into() });
@@ -371,6 +418,7 @@ mod tests {
         assert_eq!(schema["required"], json!(["action"]));
         assert!(schema["properties"]["target"].is_object());
         assert!(schema["properties"]["item"].is_object());
+        assert!(schema["properties"]["code"].is_object());
     }
 
     #[test]
@@ -472,4 +520,66 @@ mod tests {
         assert_eq!(parse_rule_based("おどる", &w), Command::new(Action::Unknown));
         assert_eq!(parse_rule_based("   ", &w), Command::new(Action::Unknown));
     }
+
+    /// Lobby with a watchdog and a keypad safe; battery and dead flashlight
+    /// held; the (not yet built) flashlight exists only as a recipe product.
+    fn puzzle_world() -> GameWorld {
+        let mut rooms = corridor(&["ロビー"]);
+        let mut dog = guard("watchdog", "番犬", Direction::East, "sausage");
+        dog.aliases = vec!["犬".into()];
+        rooms[0].features.push(dog);
+        rooms[0].features.push(code_lock("safe", "金庫", &["key"], "2985", &[]));
+        rooms[0].items.push("sausage".into());
+        let mut sausage = item("sausage", "魚肉ソーセージ");
+        sausage.aliases = vec!["ソーセージ".into()];
+        let items = vec![
+            sausage,
+            item("battery", "乾電池"),
+            item("deadlight", "電池切れの懐中電灯"),
+            item("flashlight", "懐中電灯"),
+        ];
+        let mut w = world(rooms, items, 20);
+        w.player.inventory = vec!["battery".into(), "deadlight".into()];
+        w
+    }
+
+    #[test]
+    fn numbers_are_entered_into_keypads() {
+        let w = puzzle_world();
+        let enter = |code: &str| Command::new(Action::Enter).with_code(code);
+        assert_eq!(parse_rule_based("金庫に2985と入力", &w), enter("2985").with_target("safe"));
+        assert_eq!(parse_rule_based("２９８５を入力する", &w), enter("2985"));
+        assert_eq!(parse_rule_based("ENTER 2985", &w), enter("2985"));
+        assert_eq!(parse_rule_based("ダイヤルを1985に合わせる", &w), enter("1985"));
+    }
+
+    #[test]
+    fn items_are_handed_to_guards() {
+        let w = puzzle_world();
+        let give = Command::new(Action::Use).with_item("sausage").with_target("watchdog");
+        assert_eq!(parse_rule_based("ソーセージを番犬に渡す", &w), give);
+        assert_eq!(parse_rule_based("犬にソーセージをあげる", &w), give);
+        assert_eq!(parse_rule_based("GIVE SAUSAGE TO WATCHDOG", &w), give);
+    }
+
+    #[test]
+    fn two_held_items_are_combined() {
+        let w = puzzle_world();
+        assert_eq!(
+            parse_rule_based("乾電池を電池切れの懐中電灯と組み合わせる", &w),
+            Command::new(Action::Use).with_item("battery").with_target("deadlight")
+        );
+        assert_eq!(
+            parse_rule_based("COMBINE BATTERY WITH DEADLIGHT", &w),
+            Command::new(Action::Use).with_item("battery").with_target("deadlight")
+        );
+    }
+
+    #[test]
+    fn items_that_do_not_exist_yet_are_not_recognised() {
+        // The flashlight does not exist yet, so 懐中電灯 cannot mean it.
+        let w = puzzle_world();
+        assert_eq!(parse_rule_based("懐中電灯に乾電池を入れる", &w), Command::new(Action::Use).with_item("battery"));
+    }
+
 }

@@ -24,6 +24,15 @@ pub enum GameEvent {
     NothingHappened { item: Option<ItemId>, target: Option<FeatureId> },
     Escaped { feature: FeatureId },
     Died { cause: String },
+    /// A guard stands in the way `direction`.
+    Blocked { feature: FeatureId, direction: Direction },
+    /// The guard took `item` and stepped aside.
+    Cleared { feature: FeatureId, item: ItemId },
+    /// `item` and `with` became `product`.
+    Combined { item: ItemId, with: ItemId, product: ItemId },
+    WrongCode { feature: FeatureId, code: String },
+    /// There is nothing here to type a number into.
+    NoCodeLock,
     /// A one-off interruption that cost extra turns.
     Ambushed { threat: String, text: String },
     OutOfTurns,
@@ -53,6 +62,7 @@ pub fn apply(world: &mut GameWorld, command: &Command) -> TurnResult {
         Action::Inspect => do_inspect(world, command.target.as_deref()),
         Action::Take => do_take(world, command.target.as_deref()),
         Action::Use => do_use(world, command.item.as_deref(), command.target.as_deref()),
+        Action::Enter => do_enter(world, command.code.as_deref(), command.target.as_deref()),
     };
     if result.consumed_turn {
         spend_turn(world, &mut result.events);
@@ -121,10 +131,20 @@ fn do_move(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
     let Some(&to) = world.current_room().exits.get(&direction) else {
         return free(GameEvent::NoExit { direction: Some(direction) });
     };
+    if let Some(feature) = guard_blocking(world.current_room(), direction) {
+        return free(GameEvent::Blocked { feature, direction });
+    }
     world.player.location = to;
     let mut result = spent(GameEvent::Moved { direction, to });
     result.events.extend(spring_ambush(world, to));
     result
+}
+
+fn guard_blocking(room: &Room, direction: Direction) -> Option<FeatureId> {
+    room.features
+        .iter()
+        .find(|f| matches!(&f.kind, FeatureKind::Guard { direction: d, cleared: false, .. } if *d == direction))
+        .map(|f| f.id.clone())
 }
 
 /// Triggers the ambush the first time the player walks into its room.
@@ -154,16 +174,16 @@ fn do_inspect(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
 fn inspect_feature(world: &mut GameWorld, index: usize) -> TurnResult {
     let feature = &world.current_room().features[index];
     let id = feature.id.clone();
-    let FeatureKind::Container { required_item, opened, .. } = &feature.kind else {
+    let FeatureKind::Container { lock, opened, .. } = &feature.kind else {
         return spent(GameEvent::InspectedFeature { feature: id });
     };
     if *opened {
         return spent(GameEvent::AlreadyOpened { feature: id });
     }
-    match required_item.clone() {
-        None => spent(open_container(world, index, None)),
-        Some(tool) if world.has_item(&tool) => spent(open_container(world, index, Some(tool))),
-        Some(_) => spent(GameEvent::Locked { feature: id }),
+    match lock.clone() {
+        Lock::None => spent(open_container(world, index, None)),
+        Lock::Item { item } if world.has_item(&item) => spent(open_container(world, index, Some(item))),
+        Lock::Item { .. } | Lock::Code { .. } => spent(GameEvent::Locked { feature: id }),
     }
 }
 
@@ -221,7 +241,10 @@ fn do_use(world: &mut GameWorld, item: Option<&str>, target: Option<&str>) -> Tu
     match (held, target) {
         (held, Some(query)) => match feature_here(world, query) {
             Some(index) => use_on_feature(world, held, index),
-            None => not_found(Some(query)),
+            None => match (held, held_item(world, query)) {
+                (Some(item), Some(with)) => combine(world, item, with),
+                _ => not_found(Some(query)),
+            },
         },
         (Some(held), None) => use_without_target(world, held),
         (None, None) => not_found(None),
@@ -229,9 +252,12 @@ fn do_use(world: &mut GameWorld, item: Option<&str>, target: Option<&str>) -> Tu
 }
 
 fn use_without_target(world: &mut GameWorld, item: ItemId) -> TurnResult {
-    let lock = world.current_room().features.iter().position(|f| requires(f, &item));
-    match lock {
-        Some(index) => use_on_feature(world, Some(item), index),
+    if let Some(index) = world.current_room().features.iter().position(|f| requires(f, &item)) {
+        return use_on_feature(world, Some(item), index);
+    }
+    let partner = world.recipes.iter().filter_map(|r| r.partner(&item)).find(|p| world.has_item(p)).cloned();
+    match partner {
+        Some(with) => combine(world, item, with),
         None => spent(GameEvent::NothingHappened { item: Some(item), target: None }),
     }
 }
@@ -239,9 +265,63 @@ fn use_without_target(world: &mut GameWorld, item: ItemId) -> TurnResult {
 fn requires(feature: &Feature, item: &str) -> bool {
     match &feature.kind {
         FeatureKind::Exit { required_item } => required_item == item,
-        FeatureKind::Container { required_item: Some(r), opened: false, .. } => r == item,
+        FeatureKind::Container { lock: Lock::Item { item: r }, opened: false, .. } => r == item,
+        FeatureKind::Guard { wants, cleared: false, .. } => wants == item,
         _ => false,
     }
+}
+
+/// Turns two held parts into the recipe's product.
+fn combine(world: &mut GameWorld, item: ItemId, with: ItemId) -> TurnResult {
+    let Some(recipe) = world.recipe(&item, &with) else {
+        return spent(GameEvent::NothingHappened { item: Some(item), target: None });
+    };
+    let product = recipe.product.clone();
+    world.player.inventory.retain(|i| i != &item && i != &with);
+    world.player.inventory.push(product.clone());
+    spent(GameEvent::Combined { item, with, product })
+}
+
+/// The guard takes `item` and stops blocking the way.
+fn clear_guard(world: &mut GameWorld, index: usize, item: ItemId) -> GameEvent {
+    world.player.inventory.retain(|i| i != &item);
+    let feature = &mut world.current_room_mut().features[index];
+    if let FeatureKind::Guard { cleared, .. } = &mut feature.kind {
+        *cleared = true;
+    }
+    GameEvent::Cleared { feature: feature.id.clone(), item }
+}
+
+fn do_enter(world: &mut GameWorld, code: Option<&str>, target: Option<&str>) -> TurnResult {
+    let Some(code) = code.map(ascii_digits).filter(|c| !c.is_empty()) else {
+        return free(GameEvent::NotUnderstood);
+    };
+    let named = target.and_then(|t| feature_here(world, t)).filter(|&i| is_code_lock(&world.current_room().features[i]));
+    let Some(index) = named.or_else(|| world.current_room().features.iter().position(is_code_lock)) else {
+        return free(GameEvent::NoCodeLock);
+    };
+    let feature = &world.current_room().features[index];
+    match &feature.kind {
+        FeatureKind::Container { lock: Lock::Code { code: answer, .. }, .. } if *answer == code => {
+            spent(open_container(world, index, None))
+        }
+        _ => spent(GameEvent::WrongCode { feature: feature.id.clone(), code }),
+    }
+}
+
+fn is_code_lock(feature: &Feature) -> bool {
+    matches!(feature.kind, FeatureKind::Container { lock: Lock::Code { .. }, opened: false, .. })
+}
+
+/// The digits of `text`, full-width ones converted to ASCII.
+pub fn ascii_digits(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '0'..='9' => Some(c),
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32),
+            _ => None,
+        })
+        .collect()
 }
 
 fn use_on_feature(world: &mut GameWorld, item: Option<ItemId>, index: usize) -> TurnResult {
@@ -255,10 +335,14 @@ fn use_on_feature(world: &mut GameWorld, item: Option<ItemId>, index: usize) -> 
         }
         FeatureKind::Exit { .. } if item.is_none() => spent(GameEvent::Locked { feature: id }),
         FeatureKind::Container { .. } if item.is_none() => inspect_feature(world, index),
-        FeatureKind::Container { required_item: Some(r), opened: false, .. }
+        FeatureKind::Container { lock: Lock::Item { item: r }, opened: false, .. }
             if item.as_ref() == Some(r) =>
         {
             spent(open_container(world, index, item))
+        }
+        FeatureKind::Guard { wants, cleared: false, .. } if item.as_ref() == Some(wants) => {
+            let item = wants.clone();
+            spent(clear_guard(world, index, item))
         }
         _ => spent(nothing),
     }
@@ -594,6 +678,134 @@ mod tests {
         assert_eq!(w.player.location, 0);
     }
 
+    /// Lobby(0) -- Office(1). A watchdog in the lobby blocks the way east
+    /// until given the sausage. A keypad safe in the lobby (code 2985) holds
+    /// the key. Battery + dead flashlight make a flashlight.
+    fn puzzle_world() -> GameWorld {
+        let mut rooms = corridor(&["ロビー", "事務室"]);
+        rooms[0].features.push(guard("dog", "番犬", Direction::East, "sausage"));
+        rooms[0].features.push(code_lock("safe", "金庫", &["key"], "2985", &["cipher"]));
+        rooms[1].features.push(exit("key"));
+        let items = ["sausage", "key", "cipher", "battery", "deadlight", "flashlight", "coin"]
+            .map(|id| item(id, id))
+            .to_vec();
+        let mut w = world(rooms, items, 10);
+        w.recipes.push(Recipe::new("battery", "deadlight", "flashlight"));
+        w
+    }
+
+    fn holding(mut w: GameWorld, items: &[&str]) -> GameWorld {
+        w.player.inventory.extend(items.iter().map(|i| i.to_string()));
+        w
+    }
+
+    #[test]
+    fn a_guard_blocks_the_way_without_costing_a_turn() {
+        let mut w = puzzle_world();
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Blocked { feature: "dog".into(), direction: Direction::East }]);
+        assert!(!r.consumed_turn);
+        assert_eq!(w.player.location, 0);
+    }
+
+    #[test]
+    fn giving_the_guard_what_it_wants_clears_the_way() {
+        let mut w = holding(puzzle_world(), &["sausage"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("sausage").with_target("dog"));
+        assert_eq!(r.events, vec![GameEvent::Cleared { feature: "dog".into(), item: "sausage".into() }]);
+        assert!(r.consumed_turn);
+        assert!(!w.has_item("sausage"), "the guard keeps what it was given");
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Moved { direction: Direction::East, to: 1 }]);
+    }
+
+    #[test]
+    fn using_the_wanted_item_alone_finds_the_guard() {
+        let mut w = holding(puzzle_world(), &["sausage"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("sausage"));
+        assert_eq!(r.events, vec![GameEvent::Cleared { feature: "dog".into(), item: "sausage".into() }]);
+    }
+
+    #[test]
+    fn a_guard_ignores_other_items() {
+        let mut w = holding(puzzle_world(), &["coin"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("coin").with_target("dog"));
+        assert_eq!(r.events, vec![GameEvent::NothingHappened { item: Some("coin".into()), target: Some("dog".into()) }]);
+        assert!(w.has_item("coin"));
+    }
+
+    #[test]
+    fn combining_two_held_parts_makes_the_product() {
+        let mut w = holding(puzzle_world(), &["battery", "deadlight"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("battery").with_target("deadlight"));
+        assert_eq!(
+            r.events,
+            vec![GameEvent::Combined { item: "battery".into(), with: "deadlight".into(), product: "flashlight".into() }]
+        );
+        assert!(r.consumed_turn);
+        assert_eq!(w.player.inventory, vec!["flashlight".to_string()]);
+    }
+
+    #[test]
+    fn using_one_part_combines_it_with_the_held_partner() {
+        let mut w = holding(puzzle_world(), &["deadlight", "battery"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("battery"));
+        assert!(matches!(&r.events[..], [GameEvent::Combined { product, .. }] if product == "flashlight"));
+    }
+
+    #[test]
+    fn items_without_a_recipe_do_not_combine() {
+        let mut w = holding(puzzle_world(), &["battery", "coin"]);
+        let r = run(&mut w, cmd(Action::Use).with_item("battery").with_target("coin"));
+        assert_eq!(r.events, vec![GameEvent::NothingHappened { item: Some("battery".into()), target: None }]);
+        assert_eq!(w.player.inventory.len(), 2);
+    }
+
+    #[test]
+    fn the_right_code_opens_a_keypad_lock() {
+        let mut w = puzzle_world();
+        let r = run(&mut w, cmd(Action::Enter).with_code("2985").with_target("safe"));
+        assert_eq!(
+            r.events,
+            vec![GameEvent::Opened { feature: "safe".into(), with: None, revealed: vec!["key".into()] }]
+        );
+        assert!(w.current_room().items.contains(&"key".to_string()));
+    }
+
+    #[test]
+    fn the_code_finds_the_only_keypad_in_the_room() {
+        let mut w = puzzle_world();
+        let r = run(&mut w, cmd(Action::Enter).with_code("２９８５"));
+        assert!(matches!(&r.events[..], [GameEvent::Opened { feature, .. }] if feature == "safe"));
+    }
+
+    #[test]
+    fn a_wrong_code_costs_a_turn() {
+        let mut w = puzzle_world();
+        let r = run(&mut w, cmd(Action::Enter).with_code("1234"));
+        assert_eq!(r.events, vec![GameEvent::WrongCode { feature: "safe".into(), code: "1234".into() }]);
+        assert!(r.consumed_turn);
+    }
+
+    #[test]
+    fn entering_a_code_needs_a_keypad_and_a_number() {
+        let mut w = puzzle_world();
+        assert_eq!(run(&mut w, cmd(Action::Enter)).events, vec![GameEvent::NotUnderstood]);
+        run(&mut w, cmd(Action::Move).with_target("east"));
+        w.player.location = 1;
+        let r = run(&mut w, cmd(Action::Enter).with_code("2985"));
+        assert_eq!(r.events, vec![GameEvent::NoCodeLock]);
+        assert!(!r.consumed_turn);
+    }
+
+    #[test]
+    fn a_keypad_lock_stays_shut_when_inspected_or_used() {
+        let mut w = holding(puzzle_world(), &["coin"]);
+        assert_eq!(run(&mut w, cmd(Action::Inspect).with_target("safe")).events, vec![GameEvent::Locked { feature: "safe".into() }]);
+        let r = run(&mut w, cmd(Action::Use).with_item("coin").with_target("safe"));
+        assert_eq!(r.events, vec![GameEvent::NothingHappened { item: Some("coin".into()), target: Some("safe".into()) }]);
+    }
+
     /// Random commands on generated worlds never panic and keep invariants.
     #[test]
     fn fuzz_generated_worlds_keep_invariants() {
@@ -611,6 +823,9 @@ mod tests {
                 }
                 if rng.chance(1, 3) {
                     c.item = rng.choose(&names).cloned();
+                }
+                if rng.chance(1, 4) {
+                    c.code = Some(format!("{:04}", rng.range(0, 10_000)));
                 }
                 apply(&mut w, &c);
                 assert_eq!(w.player.turns_left + w.player.turns_taken, w.max_turns, "seed {seed}");

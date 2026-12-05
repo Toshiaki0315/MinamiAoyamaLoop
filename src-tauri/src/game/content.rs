@@ -33,6 +33,19 @@ pub struct AmbushTemplate {
     pub text: &'static str,
 }
 
+/// Two parts that combine into a lock pair's tool (`product`).
+pub struct RecipeTemplate {
+    pub product: &'static str,
+    pub parts: [ItemTemplate; 2],
+}
+
+/// Someone blocking a dead end until given `bait`.
+pub struct GuardTemplate {
+    pub feature: FeatureTemplate,
+    pub bait: ItemTemplate,
+    pub cleared_text: &'static str,
+}
+
 pub struct TrapTemplate {
     pub feature: FeatureTemplate,
     pub cause: &'static str,
@@ -109,16 +122,75 @@ pub const LOCK_PAIRS: &[LockPair] = &[
         container: FeatureTemplate { id: "vent", name: "通風口のカバー", aliases: &["つうふうこう", "カバー", "通風口"], description: "ネジで固く留められている。" },
     },
     LockPair {
-        tool: ItemTemplate { id: "memo", name: "番号のメモ", aliases: &["めも"], description: "4桁の数字が走り書きされている。" },
-        container: FeatureTemplate { id: "safe", name: "金庫", aliases: &["きんこ"], description: "ダイヤル式の小さな金庫。" },
-    },
-    LockPair {
         tool: ItemTemplate { id: "flashlight", name: "懐中電灯", aliases: &["かいちゅうでんとう", "ライト"], description: "電池はまだ生きている。" },
         container: FeatureTemplate { id: "underfloor", name: "床下の暗がり", aliases: &["ゆかした", "床下", "暗がり"], description: "真っ暗で、手探りでは何も見つからない。" },
     },
     LockPair {
         tool: ItemTemplate { id: "coin", name: "百円玉", aliases: &["ひゃくえんだま", "コイン", "硬貨"], description: "昭和六十年の百円玉。" },
         container: FeatureTemplate { id: "coinlocker", name: "コインロッカー", aliases: &["ろっかー"], description: "百円を入れないと開かない。" },
+    },
+    LockPair {
+        tool: ItemTemplate { id: "hookpole", name: "引っ掛け棒", aliases: &["ひっかけぼう"], description: "針金ハンガーの先をモップの柄に巻きつけた、即席の引っ掛け棒。" },
+        container: FeatureTemplate { id: "hatch", name: "天井の点検口", aliases: &["てんけんこう", "点検口", "天井"], description: "手の届かない高さにある点検口。長い棒で引っ掛ければ開きそうだ。" },
+    },
+];
+
+/// Lock-pair tools that can also be built from two parts.
+pub const RECIPES: &[RecipeTemplate] = &[
+    RecipeTemplate {
+        product: "flashlight",
+        parts: [
+            ItemTemplate { id: "deadlight", name: "電池切れの懐中電灯", aliases: &["でんちぎれ"], description: "スイッチを入れても点かない。電池が抜かれている。" },
+            ItemTemplate { id: "battery", name: "乾電池", aliases: &["かんでんち", "電池", "でんち"], description: "単一形の乾電池。まだ使えそうだ。" },
+        ],
+    },
+    RecipeTemplate {
+        product: "hookpole",
+        parts: [
+            ItemTemplate { id: "mophandle", name: "モップの柄", aliases: &["もっぷ", "柄"], description: "先の取れたモップの柄。長さは1メートル半ほど。" },
+            ItemTemplate { id: "hanger", name: "針金ハンガー", aliases: &["はりがね", "ハンガー", "針金"], description: "クリーニング屋の針金ハンガー。曲げればフックになる。" },
+        ],
+    },
+];
+
+/// Containers opened by a 4-digit code.
+pub const CODE_LOCKS: &[FeatureTemplate] = &[
+    FeatureTemplate { id: "safe", name: "金庫", aliases: &["きんこ"], description: "ダイヤル式の小さな金庫。4桁の番号で開くらしい。" },
+    FeatureTemplate { id: "trunk", name: "ダイヤル錠のトランク", aliases: &["とらんく", "トランク"], description: "4桁のダイヤル錠が付いた古い革のトランク。" },
+    FeatureTemplate { id: "cabinet", name: "電子ロックの戸棚", aliases: &["とだな", "戸棚"], description: "テンキーの付いた戸棚。液晶に「CODE: ----」と表示されている。" },
+];
+
+/// The two halves of a torn note; their descriptions get the digits.
+pub const FRAGMENTS: [ItemTemplate; 2] = [
+    ItemTemplate { id: "memoleft", name: "メモの切れ端（左）", aliases: &["ひだりのきれはし", "左の切れ端"], description: "破れたメモの左半分。" },
+    ItemTemplate { id: "memoright", name: "メモの切れ端（右）", aliases: &["みぎのきれはし", "右の切れ端"], description: "破れたメモの右半分。" },
+];
+
+/// A note spelling the code in letters (A=1 ... I=9).
+pub const CIPHER: ItemTemplate =
+    ItemTemplate { id: "ciphermemo", name: "暗号メモ", aliases: &["あんごうめも", "暗号"], description: "アルファベットが並んだメモ。" };
+
+/// The letter standing for a non-zero digit in [`CIPHER`] (1 → A).
+pub fn cipher_letter(digit: char) -> char {
+    let n = digit.to_digit(10).unwrap_or(1).max(1);
+    char::from(b'A' + n as u8 - 1)
+}
+
+pub const GUARDS: &[GuardTemplate] = &[
+    GuardTemplate {
+        feature: FeatureTemplate { id: "watchdog", name: "番犬", aliases: &["ばんけん", "犬", "いぬ"], description: "よだれを垂らした番犬が低く唸っている。ひどく腹を空かせているようだ。" },
+        bait: ItemTemplate { id: "sausage", name: "魚肉ソーセージ", aliases: &["そーせーじ", "ソーセージ"], description: "銀色のフィルムに包まれた魚肉ソーセージ。" },
+        cleared_text: "番犬は魚肉ソーセージにかぶりつき、尻尾を振って道を空けた。",
+    },
+    GuardTemplate {
+        feature: FeatureTemplate { id: "receptionist", name: "受付係", aliases: &["うけつけがかり", "受付", "うけつけ"], description: "「関係者以外立入禁止」と腕を組む受付係。眠そうに何度もあくびをしている。" },
+        bait: ItemTemplate { id: "cancoffee", name: "缶コーヒー", aliases: &["かんこーひー", "コーヒー"], description: "まだ温かい微糖の缶コーヒー。" },
+        cleared_text: "受付係は缶コーヒーを一気に飲み干すと、目を細めて通してくれた。",
+    },
+    GuardTemplate {
+        feature: FeatureTemplate { id: "guardrobot", name: "旧式の警備ロボ", aliases: &["けいびろぼ", "警備ロボ", "ロボ"], description: "「パスワード・フロッピー ヲ 挿入セヨ」と繰り返す、角ばった旧式の警備ロボ。" },
+        bait: ItemTemplate { id: "floppy", name: "フロッピーディスク", aliases: &["ふろっぴー", "フロッピー"], description: "「PASSWORD」とラベルの貼られた5インチのフロッピーディスク。" },
+        cleared_text: "警備ロボはフロッピーディスクを読み込むと「ドウゾ オ通リクダサイ」と脇へ退いた。",
     },
 ];
 
@@ -186,8 +258,17 @@ mod tests {
         EXITS.iter().for_each(&mut push_feature);
         LOCK_PAIRS.iter().for_each(|p| push_feature(&p.container));
         PLAIN_CONTAINERS.iter().for_each(&mut push_feature);
+        CODE_LOCKS.iter().for_each(&mut push_feature);
+        GUARDS.iter().for_each(|g| push_feature(&g.feature));
         TRAPS.iter().for_each(|t| push_feature(&t.feature));
-        let items = KEYS.iter().chain(LOCK_PAIRS.iter().map(|p| &p.tool)).chain(DISTRACTORS);
+        let items = KEYS
+            .iter()
+            .chain(LOCK_PAIRS.iter().map(|p| &p.tool))
+            .chain(RECIPES.iter().flat_map(|r| &r.parts))
+            .chain(GUARDS.iter().map(|g| &g.bait))
+            .chain(&FRAGMENTS)
+            .chain(std::iter::once(&CIPHER))
+            .chain(DISTRACTORS);
         for item in items {
             let mut names = vec![item.name];
             names.extend_from_slice(item.aliases);
@@ -220,6 +301,29 @@ mod tests {
         assert!(causes.contains("敵性忍者"));
         assert!(causes.contains("セキュリティ・ロボ"));
         assert!(TRAPS.iter().any(|t| t.feature.name.contains("ドア")), "opening a door carelessly");
+    }
+
+    #[test]
+    fn recipes_build_lock_pair_tools() {
+        for recipe in RECIPES {
+            assert!(LOCK_PAIRS.iter().any(|p| p.tool.id == recipe.product), "{}", recipe.product);
+        }
+    }
+
+    #[test]
+    fn cipher_letters_start_at_a() {
+        assert_eq!(cipher_letter('1'), 'A');
+        assert_eq!(cipher_letter('9'), 'I');
+        assert_eq!(["2", "9", "8", "5"].map(|d| cipher_letter(d.chars().next().unwrap())), ['B', 'I', 'H', 'E']);
+    }
+
+    #[test]
+    fn guards_hint_at_what_they_want() {
+        let hints = ["腹を空かせ", "あくび", "フロッピー"];
+        for (guard, hint) in GUARDS.iter().zip(hints) {
+            assert!(guard.feature.description.contains(hint), "{}", guard.feature.name);
+            assert!(guard.cleared_text.contains(guard.bait.name), "{}", guard.feature.name);
+        }
     }
 
     #[test]

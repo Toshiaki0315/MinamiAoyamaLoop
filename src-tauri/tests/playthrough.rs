@@ -2,130 +2,64 @@
 //! through the session (offline mode: rule-based parser + factual narration).
 
 use minami_aoyama_loop_lib::game::generator::generate;
-use minami_aoyama_loop_lib::game::model::{FeatureKind, GameStatus, GameWorld, RoomId};
+use minami_aoyama_loop_lib::game::model::{FeatureKind, GameStatus, GameWorld};
+use minami_aoyama_loop_lib::game::solver::{shortest_plan, Step};
 use minami_aoyama_loop_lib::llm::mock::MockLlmClient;
 use minami_aoyama_loop_lib::llm::LlmError;
 use minami_aoyama_loop_lib::session::GameSession;
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-fn offline_session(mut world: GameWorld) -> GameSession {
-    // Generous budget: this test checks the parser/engine path, not pacing.
-    world.player.turns_left = 99;
-    world.max_turns = 99;
+fn offline_session(world: GameWorld) -> GameSession {
     let mock = MockLlmClient::new();
     mock.push_error(LlmError::Unavailable("offline test".into()));
     GameSession::from_world(world, Arc::new(mock))
 }
 
-/// Directions (as Japanese input) for the shortest path between rooms.
-fn path(world: &GameWorld, from: RoomId, to: RoomId) -> Vec<String> {
-    let mut prev: HashMap<RoomId, (RoomId, String)> = HashMap::new();
-    let mut queue = VecDeque::from([from]);
-    while let Some(r) = queue.pop_front() {
-        for (dir, &next) in &world.rooms[r].exits {
-            if next != from && !prev.contains_key(&next) {
-                prev.insert(next, (r, format!("{}へ行く", dir.label())));
-                queue.push_back(next);
-            }
-        }
-    }
-    let mut steps = Vec::new();
-    let mut cur = to;
-    while cur != from {
-        let (p, step) = prev[&cur].clone();
-        steps.push(step);
-        cur = p;
-    }
-    steps.reverse();
-    steps
+fn feature_name(world: &GameWorld, id: &str) -> String {
+    world.rooms.iter().flat_map(|r| &r.features).find(|f| f.id == id).map(|f| f.name.clone()).expect("feature")
 }
 
-/// Where an item can be picked up: (room, Some(container name) if hidden).
-fn locate_item(world: &GameWorld, id: &str) -> (RoomId, Option<String>) {
-    for room in &world.rooms {
-        if room.items.iter().any(|i| i == id) {
-            return (room.id, None);
-        }
-        for f in &room.features {
-            if let FeatureKind::Container { contents, .. } = &f.kind {
-                if contents.iter().any(|c| c == id) {
-                    return (room.id, Some(f.name.clone()));
-                }
-            }
-        }
+/// How a player would type each step of the plan in Japanese.
+fn japanese(world: &GameWorld, step: &Step) -> String {
+    let item = |id: &str| world.item_name(id);
+    let feature = |id: &str| feature_name(world, id);
+    match step {
+        Step::Move { direction, .. } => format!("{}へ行く", direction.label()),
+        Step::Open { feature: f, with: None } => format!("{}を調べる", feature(f)),
+        Step::Open { feature: f, with: Some(tool) } => format!("{}を{}に使う", item(tool), feature(f)),
+        Step::EnterCode { feature: f, code } => format!("{}に{code}と入力する", feature(f)),
+        Step::Take { item: i } => format!("{}を取る", item(i)),
+        Step::Combine { item: a, with: b, .. } => format!("{}を{}と組み合わせる", item(a), item(b)),
+        Step::Give { feature: f, item: i } => format!("{}を{}に渡す", item(i), feature(f)),
+        Step::Escape { feature: f, key } => format!("{}を{}に使う", item(key), feature(f)),
     }
-    panic!("item {id} not placed");
 }
 
-struct Player {
-    session: GameSession,
-    location: RoomId,
-}
-
-impl Player {
-    fn say(&mut self, input: &str) {
-        let r = self.session.submit(input);
-        assert_eq!(r.state.status, self.session.world().status);
-        self.location = self.session.world().player.location;
-    }
-
-    fn walk_to(&mut self, room: RoomId) {
-        for step in path(self.session.world(), self.location, room) {
-            self.say(&step);
+/// Every generated world can be cleared within its turn limit by typing the
+/// optimal plan, which exercises guards, recipes and code locks.
+#[test]
+fn generated_worlds_can_be_cleared_with_japanese_commands() {
+    for seed in 0..120 {
+        let world = generate(seed);
+        let plan = shortest_plan(&world).expect("solvable");
+        let mut session = offline_session(world.clone());
+        for step in &plan {
+            let input = japanese(session.world(), step);
+            let before = session.world().player.turns_taken;
+            let response = session.submit(&input);
+            assert_eq!(response.state.status, session.world().status);
+            assert!(session.world().player.turns_taken > before, "seed {seed}: 「{input}」 did nothing");
         }
-        assert_eq!(self.location, room, "navigation failed");
-    }
-
-    fn fetch(&mut self, id: &str) {
-        let world = self.session.world().clone();
-        let (room, container) = locate_item(&world, id);
-        self.walk_to(room);
-        if let Some(container) = container {
-            self.say(&format!("{container}を調べる"));
-        }
-        let name = world.item_name(id);
-        self.say(&format!("{name}を取る"));
-        assert!(self.session.world().has_item(id), "could not take {name}");
+        assert_eq!(session.world().status, GameStatus::Escaped, "seed {seed}");
     }
 }
 
 #[test]
-fn generated_worlds_can_be_cleared_with_japanese_commands() {
-    for seed in 0..80 {
-        let world = generate(seed);
-        let mut player = Player { session: offline_session(world.clone()), location: 0 };
-
-        let (exit_room, exit_name, key) = world
-            .rooms
-            .iter()
-            .flat_map(|r| r.features.iter().map(move |f| (r.id, f)))
-            .find_map(|(room, f)| match &f.kind {
-                FeatureKind::Exit { required_item } => Some((room, f.name.clone(), required_item.clone())),
-                _ => None,
-            })
-            .expect("exit");
-
-        let (key_room, key_container) = locate_item(&world, &key);
-        let container_name = key_container.expect("key is always hidden");
-        let lock = world.rooms[key_room]
-            .features
-            .iter()
-            .find(|f| f.name == container_name)
-            .and_then(|f| match &f.kind {
-                FeatureKind::Container { required_item, .. } => required_item.clone(),
-                _ => None,
-            });
-
-        if let Some(tool) = &lock {
-            player.fetch(tool);
-            player.walk_to(key_room);
-            player.say(&format!("{}を{}に使う", world.item_name(tool), container_name));
-        }
-        player.fetch(&key);
-        player.walk_to(exit_room);
-        player.say(&format!("{}を{}に使う", world.item_name(&key), exit_name));
-
-        assert_eq!(player.session.world().status, GameStatus::Escaped, "seed {seed}");
-    }
+fn generated_worlds_include_every_puzzle_kind() {
+    let worlds: Vec<GameWorld> = (0..120).map(generate).collect();
+    let any = |pred: &dyn Fn(&FeatureKind) -> bool| {
+        worlds.iter().any(|w| w.rooms.iter().flat_map(|r| &r.features).any(|f| pred(&f.kind)))
+    };
+    assert!(any(&|k| matches!(k, FeatureKind::Guard { .. })));
+    assert!(worlds.iter().any(|w| !w.recipes.is_empty()));
 }

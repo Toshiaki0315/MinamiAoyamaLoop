@@ -9,48 +9,50 @@ use std::collections::{BTreeMap, HashMap};
 
 pub const MIN_ROOMS: usize = 5;
 pub const MAX_ROOMS: usize = 6;
-pub const MIN_TURNS: u32 = 15;
-pub const MAX_TURNS: u32 = 20;
-/// Spare turns the player gets beyond the optimal solution.
+/// Spare turns the player always gets beyond the optimal solution...
 pub const MIN_SLACK: u32 = 4;
+/// ...plus up to this many more, chosen per run.
+pub const EXTRA_SLACK: u32 = 3;
 
-/// Generates a solvable world for `seed`.
+/// Generates a solvable world for `seed`. The turn limit is the optimal
+/// solution plus some slack, so harder puzzle chains get more turns.
 pub fn generate(seed: u64) -> GameWorld {
     let mut attempt: u64 = 0;
     loop {
-        let world = build(seed, attempt);
-        if is_fair(&world) {
+        let (mut world, extra) = build(seed, attempt);
+        if let Some(par) = shortest_solution(&world) {
+            let ambush = if world.ambush.is_some() { AMBUSH_TURN_COST } else { 0 };
+            world.max_turns = par + ambush + MIN_SLACK + extra;
+            world.player.turns_left = world.max_turns;
             return world;
         }
         attempt += 1;
     }
 }
 
-fn is_fair(world: &GameWorld) -> bool {
-    let ambush = if world.ambush.is_some() { AMBUSH_TURN_COST } else { 0 };
-    shortest_solution(world).is_some_and(|par| par + ambush + MIN_SLACK <= world.max_turns)
-}
-
-fn build(seed: u64, attempt: u64) -> GameWorld {
+/// A world without its turn limit, and the extra slack to grant.
+fn build(seed: u64, attempt: u64) -> (GameWorld, u32) {
     let mut rng = SeededRng::new(seed ^ attempt.wrapping_mul(0xA24B_AED4_963E_E407));
     let room_count = rng.range(MIN_ROOMS, MAX_ROOMS + 1);
-    let max_turns = rng.range(MIN_TURNS as usize, MAX_TURNS as usize + 1) as u32;
+    let extra = rng.range(0, EXTRA_SLACK as usize + 1) as u32;
     let tone = *rng.choose(&Tone::ALL).expect("tones");
-    let mut builder = WorldBuilder { rooms: layout_rooms(&mut rng, room_count), items: BTreeMap::new() };
+    let mut builder = WorldBuilder { rooms: layout_rooms(&mut rng, room_count), items: BTreeMap::new(), recipes: vec![] };
     builder.place_puzzle(&mut rng);
     builder.place_distractors(&mut rng);
     builder.place_trap(&mut rng);
     let ambush = place_ambush(&mut rng, builder.rooms.len());
-    GameWorld {
+    let world = GameWorld {
         seed,
         tone,
         rooms: builder.rooms,
         items: builder.items,
-        player: PlayerState { location: 0, inventory: vec![], turns_left: max_turns, turns_taken: 0 },
-        max_turns,
+        player: PlayerState { location: 0, inventory: vec![], turns_left: 0, turns_taken: 0 },
+        max_turns: 0,
         status: GameStatus::Playing,
         ambush,
-    }
+        recipes: builder.recipes,
+    };
+    (world, extra)
 }
 
 /// Half of the runs get one ambush, never in the starting room.
@@ -150,6 +152,10 @@ fn feature(template: &FeatureTemplate, kind: FeatureKind) -> Feature {
     }
 }
 
+fn item_described(template: &ItemTemplate, description: String) -> Item {
+    Item { description, ..item(template) }
+}
+
 fn item(template: &ItemTemplate) -> Item {
     Item {
         id: template.id.into(),
@@ -159,13 +165,36 @@ fn item(template: &ItemTemplate) -> Item {
     }
 }
 
-fn container(template: &FeatureTemplate, contents: Vec<ItemId>, required: Option<ItemId>) -> Feature {
-    feature(template, FeatureKind::Container { contents, required_item: required, opened: false })
+fn container(template: &FeatureTemplate, contents: Vec<ItemId>, lock: Lock) -> Feature {
+    feature(template, FeatureKind::Container { contents, lock, opened: false })
+}
+
+/// A dead end (a room with one way in, never the start) and the way into it
+/// from its only neighbour.
+struct DeadEnd {
+    room: RoomId,
+    neighbour: RoomId,
+    direction: Direction,
+}
+
+fn dead_ends(rooms: &[Room]) -> Vec<DeadEnd> {
+    rooms
+        .iter()
+        .skip(1)
+        .filter(|r| r.exits.len() == 1)
+        .filter_map(|r| r.exits.iter().next().map(|(&d, &n)| DeadEnd { room: r.id, neighbour: n, direction: d.opposite() }))
+        .collect()
+}
+
+/// A random 4-digit code without zeros, so it can be spelled A=1 ... I=9.
+fn random_code(rng: &mut SeededRng) -> String {
+    (0..4).map(|_| char::from(b'0' + rng.range(1, 10) as u8)).collect()
 }
 
 struct WorldBuilder {
     rooms: Vec<Room>,
     items: BTreeMap<ItemId, Item>,
+    recipes: Vec<Recipe>,
 }
 
 impl WorldBuilder {
@@ -180,34 +209,125 @@ impl WorldBuilder {
         id
     }
 
-    /// Exit door (never in the start room) opened by a key, which hides in a
-    /// container that may itself be locked by a tool.
+    /// The exit door (never in the start room) opens with a key that is
+    /// always locked away, by a tool (maybe built from two parts) or by a
+    /// code (spelled out in clues). Often a guard also blocks the dead end
+    /// holding the exit or the key. Every run chains at least two puzzles.
     fn place_puzzle(&mut self, rng: &mut SeededRng) {
-        let exit_room = rng.range(1, self.rooms.len());
         let key = self.add_item(rng.choose(content::KEYS).expect("keys"));
+        let dead_end = self.pick_dead_end(rng);
+        let guarded = dead_end.as_ref().map(|d| d.room);
+        let goal_is_exit = rng.chance(1, 2);
+        let exit_room = match guarded {
+            Some(room) if goal_is_exit => room,
+            _ => rng.range(1, self.rooms.len()),
+        };
         let exit = rng.choose(content::EXITS).expect("exits");
-        self.rooms[exit_room]
-            .features
-            .push(feature(exit, FeatureKind::Exit { required_item: key.clone() }));
+        self.rooms[exit_room].features.push(feature(exit, FeatureKind::Exit { required_item: key.clone() }));
 
-        let key_room = self.random_room(rng);
-        if !rng.chance(2, 3) {
-            let template = self.take_plain_container(rng);
-            self.rooms[key_room].features.push(container(template, vec![key], None));
-            return;
+        let key_room = match guarded {
+            Some(room) if !goal_is_exit => room,
+            _ => self.random_room(rng),
+        };
+        let alone = guarded.is_none();
+        let lock = if rng.chance(1, 2) { self.code_lock(rng, alone) } else { self.tool_lock(rng, alone) };
+        let (template, lock) = lock;
+        self.rooms[key_room].features.push(container(template, vec![key], lock));
+
+        if let Some(dead_end) = dead_end {
+            self.place_guard(rng, &dead_end);
         }
-        let pair = rng.choose(content::LOCK_PAIRS).expect("lock pairs");
-        let tool = self.add_item(&pair.tool);
-        self.rooms[key_room].features.push(container(&pair.container, vec![key], Some(tool.clone())));
-        self.place_loose_or_hidden(rng, tool);
     }
 
-    fn place_loose_or_hidden(&mut self, rng: &mut SeededRng, item: ItemId) {
-        let room = self.random_room(rng);
-        let free_container = self.has_free_plain_container();
-        if free_container && rng.chance(1, 2) {
+    fn pick_dead_end(&self, rng: &mut SeededRng) -> Option<DeadEnd> {
+        let mut candidates = dead_ends(&self.rooms);
+        if candidates.is_empty() || !rng.chance(2, 3) {
+            return None;
+        }
+        let i = rng.range(0, candidates.len());
+        Some(candidates.swap_remove(i))
+    }
+
+    /// A container opened by a tool, which is either lying around or (always
+    /// when `needs_recipe`) built from two parts.
+    fn tool_lock(&mut self, rng: &mut SeededRng, needs_recipe: bool) -> (&'static FeatureTemplate, Lock) {
+        let craftable: Vec<_> =
+            content::LOCK_PAIRS.iter().filter(|p| content::RECIPES.iter().any(|r| r.product == p.tool.id)).collect();
+        let pair = if needs_recipe || rng.chance(1, 2) {
+            *rng.choose(&craftable).expect("craftable pairs")
+        } else {
+            rng.choose(content::LOCK_PAIRS).expect("lock pairs")
+        };
+        let tool = self.add_item(&pair.tool);
+        match content::RECIPES.iter().find(|r| r.product == tool) {
+            Some(recipe) => {
+                let parts = recipe.parts.each_ref().map(|part| self.add_item(part));
+                self.recipes.push(Recipe::new(parts[0].clone(), parts[1].clone(), tool.clone()));
+                for part in parts {
+                    self.place_loose_or_hidden(rng, part, None);
+                }
+            }
+            None => self.place_loose_or_hidden(rng, tool.clone(), None),
+        }
+        (&pair.container, Lock::item(tool))
+    }
+
+    /// A container opened by a random code, given away by two torn halves of
+    /// a note or by a letter cipher. When `layered`, the first clue is itself
+    /// locked away behind a tool.
+    fn code_lock(&mut self, rng: &mut SeededRng, layered: bool) -> (&'static FeatureTemplate, Lock) {
+        let code = random_code(rng);
+        let clues: Vec<Item> = if rng.chance(1, 2) {
+            let [left, right] = &content::FRAGMENTS;
+            vec![
+                item_described(left, format!("{}「{}‥」と書かれている。", left.description, &code[..2])),
+                item_described(right, format!("{}「‥{}」と書かれている。", right.description, &code[2..])),
+            ]
+        } else {
+            let spelled: Vec<String> = code.chars().map(|d| content::cipher_letter(d).to_string()).collect();
+            let cipher = &content::CIPHER;
+            vec![item_described(cipher, format!("「{}」と書かれ、隅に小さく「A=1」とある。", spelled.join("・")))]
+        };
+        let ids: Vec<ItemId> = clues.iter().map(|c| c.id.clone()).collect();
+        for clue in clues {
+            self.items.insert(clue.id.clone(), clue);
+        }
+        let mut loose = ids.clone();
+        if layered {
+            let first = loose.remove(0);
+            let (template, lock) = self.tool_lock(rng, false);
+            let room = self.random_room(rng);
+            self.rooms[room].features.push(container(template, vec![first], lock));
+        }
+        for id in loose {
+            self.place_loose_or_hidden(rng, id, None);
+        }
+        let template = rng.choose(content::CODE_LOCKS).expect("code locks");
+        (template, Lock::Code { code, clues: ids })
+    }
+
+    /// A guard in front of the dead end, and its bait somewhere outside it.
+    fn place_guard(&mut self, rng: &mut SeededRng, dead_end: &DeadEnd) {
+        let template = rng.choose(content::GUARDS).expect("guards");
+        let bait = self.add_item(&template.bait);
+        let kind = FeatureKind::Guard {
+            direction: dead_end.direction,
+            wants: bait.clone(),
+            cleared: false,
+            cleared_text: template.cleared_text.into(),
+        };
+        self.rooms[dead_end.neighbour].features.push(feature(&template.feature, kind));
+        self.place_loose_or_hidden(rng, bait, Some(dead_end.room));
+    }
+
+    /// Drops `item` on the floor or into a free plain container, in any room
+    /// but `avoid`.
+    fn place_loose_or_hidden(&mut self, rng: &mut SeededRng, item: ItemId, avoid: Option<RoomId>) {
+        let rooms: Vec<RoomId> = (0..self.rooms.len()).filter(|&r| Some(r) != avoid).collect();
+        let room = *rng.choose(&rooms).expect("more than one room");
+        if self.has_free_plain_container() && rng.chance(1, 2) {
             let template = self.take_plain_container(rng);
-            self.rooms[room].features.push(container(template, vec![item], None));
+            self.rooms[room].features.push(container(template, vec![item], Lock::None));
             return;
         }
         self.rooms[room].items.push(item);
@@ -219,7 +339,7 @@ impl WorldBuilder {
         rng.shuffle(&mut pool);
         for template in pool.into_iter().take(count) {
             let id = self.add_item(template);
-            self.place_loose_or_hidden(rng, id);
+            self.place_loose_or_hidden(rng, id, None);
         }
     }
 
@@ -286,7 +406,6 @@ mod tests {
         for seed in SEEDS {
             let w = generate(seed);
             assert!((MIN_ROOMS..=MAX_ROOMS).contains(&w.rooms.len()), "seed {seed}");
-            assert!((MIN_TURNS..=MAX_TURNS).contains(&w.max_turns), "seed {seed}");
             assert_eq!(w.seed, seed);
             assert_eq!(w.player.location, 0);
             assert_eq!(w.player.turns_left, w.max_turns);
@@ -348,6 +467,9 @@ mod tests {
             sorted.sort();
             sorted.dedup();
             assert_eq!(sorted.len(), placed.len(), "duplicate placement, seed {seed}");
+            // Recipe products only appear once their parts are combined.
+            sorted.extend(w.recipes.iter().map(|r| r.product.as_str()));
+            sorted.sort();
             let known: Vec<&str> = w.items.keys().map(String::as_str).collect();
             assert_eq!(sorted, known, "seed {seed}");
         }
@@ -360,7 +482,7 @@ mod tests {
             for f in features(&w) {
                 let required = match &f.kind {
                     FeatureKind::Exit { required_item } => Some(required_item),
-                    FeatureKind::Container { required_item, .. } => required_item.as_ref(),
+                    FeatureKind::Container { lock: Lock::Item { item }, .. } => Some(item),
                     _ => None,
                 };
                 if let Some(id) = required {
@@ -386,7 +508,101 @@ mod tests {
             let w = generate(seed);
             let par = shortest_solution(&w).unwrap_or_else(|| panic!("unsolvable seed {seed}"));
             let ambush = if w.ambush.is_some() { AMBUSH_TURN_COST } else { 0 };
-            assert!(par + ambush + MIN_SLACK <= w.max_turns, "seed {seed}: par {par} max {}", w.max_turns);
+            let spare = w.max_turns - par - ambush;
+            assert!((MIN_SLACK..=MIN_SLACK + EXTRA_SLACK).contains(&spare), "seed {seed}: par {par} max {}", w.max_turns);
+        }
+    }
+
+    /// The container holding the exit key.
+    fn key_container(w: &GameWorld) -> &Feature {
+        let FeatureKind::Exit { required_item: key } = &features(w).find(|f| matches!(f.kind, FeatureKind::Exit { .. })).unwrap().kind else {
+            unreachable!()
+        };
+        features(w)
+            .find(|f| matches!(&f.kind, FeatureKind::Container { contents, .. } if contents.contains(key)))
+            .expect("the key is always hidden in a container")
+    }
+
+    fn guards(w: &GameWorld) -> Vec<(RoomId, &Feature)> {
+        w.rooms
+            .iter()
+            .flat_map(|r| r.features.iter().map(move |f| (r.id, f)))
+            .filter(|(_, f)| matches!(f.kind, FeatureKind::Guard { .. }))
+            .collect()
+    }
+
+    fn has_code_lock(w: &GameWorld) -> bool {
+        features(w).any(|f| matches!(f.kind, FeatureKind::Container { lock: Lock::Code { .. }, .. }))
+    }
+
+    #[test]
+    fn the_key_is_always_behind_a_lock() {
+        for seed in SEEDS {
+            let w = generate(seed);
+            let FeatureKind::Container { lock, .. } = &key_container(&w).kind else { unreachable!() };
+            assert_ne!(*lock, Lock::None, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn every_world_chains_at_least_two_puzzles() {
+        for seed in SEEDS {
+            let w = generate(seed);
+            let item_locks = features(&w)
+                .filter(|f| matches!(f.kind, FeatureKind::Container { lock: Lock::Item { .. }, .. }))
+                .count();
+            let count = item_locks + guards(&w).len() + w.recipes.len() + usize::from(has_code_lock(&w));
+            assert!(count >= 2, "seed {seed}: only {count} puzzle(s)");
+        }
+    }
+
+    #[test]
+    fn puzzle_kinds_vary_across_seeds() {
+        let worlds: Vec<GameWorld> = SEEDS.map(generate).collect();
+        let share = |pred: &dyn Fn(&GameWorld) -> bool| worlds.iter().filter(|w| pred(w)).count();
+        let total = worlds.len();
+        for (name, count) in [
+            ("guard", share(&|w| !guards(w).is_empty())),
+            ("recipe", share(&|w| !w.recipes.is_empty())),
+            ("code lock", share(&|w| has_code_lock(w))),
+        ] {
+            assert!(count * 5 > total && count < total, "{name}: {count}/{total}");
+        }
+    }
+
+    #[test]
+    fn guards_block_a_dead_end_with_the_exit_or_the_key() {
+        for seed in SEEDS {
+            let w = generate(seed);
+            for (room, guard) in guards(&w) {
+                let FeatureKind::Guard { direction, wants, cleared, .. } = &guard.kind else { unreachable!() };
+                assert!(!cleared);
+                let behind = &w.rooms[w.rooms[room].exits[direction]];
+                assert_eq!(behind.exits.len(), 1, "seed {seed}: the guarded room must be a dead end");
+                let holds_goal = behind.features.iter().any(|f| {
+                    matches!(f.kind, FeatureKind::Exit { .. }) || f.id == key_container(&w).id
+                });
+                assert!(holds_goal, "seed {seed}");
+                let bait_behind = behind.items.contains(wants)
+                    || behind.features.iter().any(|f| matches!(&f.kind, FeatureKind::Container { contents, .. } if contents.contains(wants)));
+                assert!(!bait_behind, "seed {seed}: the bait is behind the guard");
+            }
+        }
+    }
+
+    #[test]
+    fn code_clues_give_the_code_away() {
+        for seed in SEEDS {
+            let w = generate(seed);
+            for f in features(&w) {
+                let FeatureKind::Container { lock: Lock::Code { code, clues }, .. } = &f.kind else { continue };
+                assert_eq!(code.len(), 4, "seed {seed}");
+                assert!(!clues.is_empty(), "seed {seed}");
+                let text: String = clues.iter().map(|c| w.items[c].description.clone()).collect();
+                let spelled: String = code.chars().map(|d| content::cipher_letter(d).to_string()).collect::<Vec<_>>().join("・");
+                let halves = text.contains(&code[..2]) && text.contains(&code[2..]);
+                assert!(halves || text.contains(&spelled), "seed {seed}: {code} in {text}");
+            }
         }
     }
 
@@ -407,11 +623,11 @@ mod tests {
         let with_lock = SEEDS
             .filter(|&s| {
                 features(&generate(s)).any(|f| {
-                    matches!(f.kind, FeatureKind::Container { required_item: Some(_), .. })
+                    matches!(f.kind, FeatureKind::Container { lock: Lock::Item { .. }, .. })
                 })
             })
             .count();
-        assert!(with_lock > 100 && with_lock < 300, "{with_lock}");
+        assert!(with_lock * 4 > SEEDS.count() && with_lock < SEEDS.count(), "{with_lock}");
     }
 
     #[test]
