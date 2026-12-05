@@ -56,8 +56,29 @@ make dev        # アプリを起動
 | `src-tauri/src/app_state.rs`, `lib.rs` | Tauri IPC コマンド (`new_game` / `submit_command` / `get_state`) |
 | `src/` | チャット風 GUI (TypeScript, Vitest) |
 
-## 配布版の初回起動について
-アドホック署名のため Gatekeeper の警告が出る場合があります。Finder で右クリック →「開く」、または次を実行してください。
+## 配布版 (.dmg) のインストール
+動作環境: macOS 27 以降 / Apple Silicon
+
+1. `MinamiAoyamaLoop.dmg` をダブルクリックして開きます。
+2. 表示されたウィンドウで `MinamiAoyamaLoop.app` を `Applications` フォルダへドラッグします。
+3. Finder のサイドバーでディスクイメージを取り出します。
+
+配布用 dmg は `make dmg` でリポジトリ直下に作成されます。
+
+### 初回起動時の警告 (Gatekeeper)
+このアプリは Apple の公証 (Notarization) を受けていないアドホック署名のため、インターネットからダウンロードした dmg で初回起動すると「開けません」という警告が表示されます。次のどちらかの方法で許可してください（許可は初回のみ必要です）。
+
+**方法 1: システム設定から許可する（推奨）**
+1. アプリを一度ダブルクリックし、警告が出たら「完了」で閉じます。
+2. 「システム設定」→「プライバシーとセキュリティ」を開き、下部の「セキュリティ」欄にある「"MinamiAoyamaLoop"は開けませんでした」の横の「このまま開く」をクリックします。
+3. 確認ダイアログで「このまま開く」を選び、ログインパスワードまたは Touch ID で認証します。
+
+> macOS 15 以降では、Finder の右クリック →「開く」では警告を回避できません。
+
+**方法 2: ターミナルで隔離属性を外す**
+`Applications` にコピーした後で、ダウンロード時に付く隔離属性 (`com.apple.quarantine`) だけを取り除きます。
 ```bash
-xattr -cr /Applications/MinamiAoyamaLoop.app
+xattr -dr com.apple.quarantine /Applications/MinamiAoyamaLoop.app
 ```
+
+> 自分でビルドした dmg（ダウンロードしていないもの）には隔離属性が付かないため、警告は表示されません。
