@@ -1,8 +1,8 @@
 //! Generates GM narration with the LLM, grounded in deterministic facts.
 
-use super::text::{fact_lines, room_facts};
+use super::text::{fact_lines, feature_name, room_facts};
 use crate::game::engine::GameEvent;
-use crate::game::model::{GameStatus, GameWorld};
+use crate::game::model::{Direction, GameStatus, GameWorld};
 use crate::llm::{LlmClient, LlmRequest};
 
 /// Builds the GM instructions for the run's tone.
@@ -34,7 +34,121 @@ pub fn is_mechanical(events: &[GameEvent]) -> bool {
     })
 }
 
-/// Narration for a turn. Falls back to the factual text on any LLM error.
+/// Longest acceptable turn narration, in characters.
+pub const TURN_MAX_CHARS: usize = 160;
+
+/// Attempts at an acceptable narration before using the factual text.
+const NARRATION_ATTEMPTS: usize = 2;
+
+/// Extra rules for per-turn narration: report the result first, keep every
+/// name the player needs, and invent nothing.
+pub fn turn_instructions(world: &GameWorld) -> String {
+    format!(
+        "{base}\
+最初の文で、行動によって起きたことを書くこと（着いた場所、手に入れた物、中から出てきた物など）。\
+「必ず含める語句」はすべて、そのままの表記で文中に入れること。\
+調べていない物・開けていない物の状態を変えないこと（開く・押す・鳴る・動くといった描写をしない）。\
+事実にない物・アイテム・扉・出口・人物を書かないこと。方角には触れないこと（進める方角は画面に表示される）。\
+問いかけや「？」で終わらせないこと。強調記号（**）などの装飾は使わないこと。\
+脱出に成功したときは、ループが続く・何かが迫るといった不穏な描写で締めないこと。\
+全体で{TURN_MAX_CHARS}字以内、1〜3文にすること。",
+        base = instructions(world)
+    )
+}
+
+/// What a turn narration must and must not contain.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnRules {
+    /// Names the player needs to learn this turn, in order of appearance.
+    pub required: Vec<String>,
+    /// Phrases that would mislead: directions the player cannot go, actions
+    /// the player did not take, the loop going on after an escape.
+    pub forbidden: Vec<String>,
+}
+
+/// Builds the rules for narrating `events` in the (already updated) world.
+pub fn turn_rules(world: &GameWorld, events: &[GameEvent]) -> TurnRules {
+    let mut required = Vec::new();
+    for name in events.iter().flat_map(|e| event_terms(world, e)) {
+        if !required.contains(&name) {
+            required.push(name);
+        }
+    }
+    let mut forbidden = forbidden_directions(world, events);
+    if events.iter().all(|e| matches!(e, GameEvent::Looked | GameEvent::Moved { .. })) {
+        forbidden.extend(UNTAKEN_ACTION_PHRASES.iter().map(|p| p.to_string()));
+    }
+    if events.iter().any(|e| matches!(e, GameEvent::Escaped { .. })) {
+        forbidden.extend(LOOP_GOES_ON_PHRASES.iter().map(|p| p.to_string()));
+    }
+    TurnRules { required, forbidden }
+}
+
+/// Interactions that must not appear when the player only moved or looked.
+const UNTAKEN_ACTION_PHRASES: &[&str] =
+    &["開け", "開い", "開く", "押し", "押す", "押さ", "鳴り", "鳴っ", "鳴る", "動き出", "動い", "手に取", "手をかけ", "触れ", "拾"];
+
+/// Phrases that undo an escape (the loop restarting, a threat closing in).
+const LOOP_GOES_ON_PHRASES: &[&str] =
+    &["再び", "また同じ", "繰り返", "近づ", "迫", "終わらない", "まだ終わ", "ループが続"];
+
+fn event_terms(world: &GameWorld, event: &GameEvent) -> Vec<String> {
+    match event {
+        GameEvent::Looked | GameEvent::Moved { .. } => room_terms(world),
+        GameEvent::InspectedFeature { feature }
+        | GameEvent::AlreadyOpened { feature }
+        | GameEvent::Locked { feature }
+        | GameEvent::CannotTake { feature }
+        | GameEvent::Escaped { feature } => vec![feature_name(world, feature)],
+        GameEvent::InspectedItem { item } | GameEvent::Taken { item } => vec![world.item_name(item)],
+        GameEvent::Opened { feature, revealed, .. } => {
+            let mut terms = vec![feature_name(world, feature)];
+            terms.extend(revealed.iter().map(|i| world.item_name(i)));
+            terms
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The room's name, then its features and the items on the floor.
+fn room_terms(world: &GameWorld) -> Vec<String> {
+    let room = world.current_room();
+    let mut terms = vec![room.name.clone()];
+    terms.extend(room.features.iter().map(|f| f.name.clone()));
+    terms.extend(room.items.iter().map(|i| world.item_name(i)));
+    terms
+}
+
+/// Phrases for every direction that is neither an exit here nor the way the
+/// player just moved.
+fn forbidden_directions(world: &GameWorld, events: &[GameEvent]) -> Vec<String> {
+    let moved = events.iter().filter_map(|e| match e {
+        GameEvent::Moved { direction, .. } => Some(*direction),
+        _ => None,
+    });
+    let allowed: Vec<Direction> = world.current_room().exits.keys().copied().chain(moved).collect();
+    Direction::ALL
+        .iter()
+        .filter(|d| !allowed.contains(d))
+        .flat_map(|d| ["へ", "に", "の", "側"].map(|p| format!("{}{p}", d.label())))
+        .collect()
+}
+
+/// True when a narration keeps every required name and stays within bounds.
+pub fn is_acceptable_turn(text: &str, rules: &TurnRules) -> bool {
+    if text.chars().count() > TURN_MAX_CHARS || text.contains('？') || text.contains('?') {
+        return false;
+    }
+    if !rules.required.iter().all(|t| text.contains(t.as_str())) {
+        return false;
+    }
+    // Names such as 「開いたマンホール」 may contain a forbidden phrase.
+    let rest = rules.required.iter().fold(text.to_string(), |acc, t| acc.replace(t.as_str(), "＿"));
+    !rules.forbidden.iter().any(|p| rest.contains(p.as_str()))
+}
+
+/// Narration for a turn. Falls back to the factual text when the LLM fails
+/// or keeps breaking the rules.
 pub fn narrate_turn(
     llm: Option<&dyn LlmClient>,
     world: &GameWorld,
@@ -45,12 +159,16 @@ pub fn narrate_turn(
     if is_mechanical(events) {
         return facts;
     }
-    let prompt = format!(
+    let rules = turn_rules(world, events);
+    let mut prompt = format!(
         "プレイヤーの入力: {input}\n現在地: {room}\n事実:\n{facts}",
         room = world.current_room().name
     );
-    let request = LlmRequest::new(prompt).with_instructions(instructions(world));
-    ask(llm, request).unwrap_or(facts)
+    if !rules.required.is_empty() {
+        prompt.push_str(&format!("\n必ず含める語句: {}", rules.required.join("、")));
+    }
+    let request = LlmRequest::new(prompt).with_instructions(turn_instructions(world));
+    ask_until(llm, &request, |text| is_acceptable_turn(text, &rules)).unwrap_or(facts)
 }
 
 /// Extra rules for the opening narration: the player has done nothing yet.
@@ -80,9 +198,6 @@ pub fn is_acceptable_intro(text: &str) -> bool {
     !INTRO_FORBIDDEN_PHRASES.iter().any(|p| text.contains(p))
 }
 
-/// Attempts at an acceptable intro before using the fixed text.
-const INTRO_ATTEMPTS: usize = 2;
-
 /// Opening narration for a new run.
 pub fn narrate_intro(llm: Option<&dyn LlmClient>, world: &GameWorld) -> String {
     let facts = room_facts(world).join("\n");
@@ -93,14 +208,7 @@ pub fn narrate_intro(llm: Option<&dyn LlmClient>, world: &GameWorld) -> String {
         "導入文を書いてください。主人公は同じ夜を繰り返す南青山で、たった今この場所で我に返ったところ。\n事実:\n{facts}"
     );
     let request = LlmRequest::new(prompt).with_instructions(intro_instructions(world));
-    for _ in 0..INTRO_ATTEMPTS {
-        match ask(llm, request.clone()) {
-            Some(text) if is_acceptable_intro(&text) => return text,
-            Some(_) => continue,
-            None => break,
-        }
-    }
-    fallback
+    ask_until(llm, &request, is_acceptable_intro).unwrap_or(fallback)
 }
 
 /// Ironic one-paragraph summary when the game ends.
@@ -117,7 +225,7 @@ pub fn narrate_ending(llm: Option<&dyn LlmClient>, world: &GameWorld) -> String 
         room = world.current_room().name,
     );
     let request = LlmRequest::new(prompt).with_instructions(instructions(world));
-    ask(llm, request).unwrap_or_else(|| fallback_ending(&world.status).to_string())
+    ask(llm, &request).unwrap_or_else(|| fallback_ending(&world.status).to_string())
 }
 
 fn fallback_ending(status: &GameStatus) -> &'static str {
@@ -138,8 +246,22 @@ fn status_summary(status: &GameStatus) -> &'static str {
     }
 }
 
-fn ask(llm: Option<&dyn LlmClient>, request: LlmRequest) -> Option<String> {
-    llm?.respond(&request).ok().filter(|t| !t.trim().is_empty())
+fn ask(llm: Option<&dyn LlmClient>, request: &LlmRequest) -> Option<String> {
+    let raw = llm?.respond(request).ok()?;
+    let text: String = raw.replace('*', "").lines().map(str::trim).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Asks up to `NARRATION_ATTEMPTS` times for a text that passes `accept`.
+/// Stops early when the LLM itself fails.
+fn ask_until(llm: Option<&dyn LlmClient>, request: &LlmRequest, accept: impl Fn(&str) -> bool) -> Option<String> {
+    for _ in 0..NARRATION_ATTEMPTS {
+        let text = ask(llm, request)?;
+        if accept(&text) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -177,17 +299,143 @@ mod tests {
 
     #[test]
     fn narrate_turn_uses_llm_with_facts() {
-        let llm = MockLlmClient::with_responses(["机の引き出しが、きしんだ音を立てて開いた。"]);
+        let llm = MockLlmClient::with_responses(["机の引き出しが、きしんだ音を立てて開き、鍵が転がり出た。"]);
         let w = test_world();
         let events = [GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec!["key".into()] }];
         let text = narrate_turn(Some(&llm), &w, "机を調べる", &events);
-        assert_eq!(text, "机の引き出しが、きしんだ音を立てて開いた。");
+        assert_eq!(text, "机の引き出しが、きしんだ音を立てて開き、鍵が転がり出た。");
         let req = &llm.requests()[0];
         assert!(req.prompt.contains("机を調べる"));
-        assert!(req.prompt.contains("鍵"));
         assert!(req.prompt.contains("喫茶店"));
+        assert!(req.prompt.contains("必ず含める語句: 机、鍵"));
         assert!(req.schema.is_none());
-        assert_eq!(req.instructions.as_deref(), Some(instructions(&w).as_str()));
+        assert_eq!(req.instructions.as_deref(), Some(turn_instructions(&w).as_str()));
+    }
+
+    #[test]
+    fn turn_instructions_state_the_narration_rules() {
+        let w = test_world();
+        let text = turn_instructions(&w);
+        assert!(text.starts_with(&instructions(&w)));
+        assert!(text.contains("最初の文で"));
+        assert!(text.contains("調べていない物"));
+        let turn_part = &text[instructions(&w).len()..];
+        assert!(!turn_part.contains("結果"), "the model echoes 「〜した結果、」 back");
+        assert!(text.contains("必ず含める語句"));
+        assert!(text.contains("方角には触れない"));
+        assert!(text.contains("問いかけ"));
+        assert!(text.contains("脱出に成功したとき"));
+        assert!(text.contains(&format!("{TURN_MAX_CHARS}字以内")));
+    }
+
+    #[test]
+    fn required_terms_cover_what_the_player_must_learn() {
+        let mut w = test_world();
+        w.rooms[1].items.push("memo".into());
+        w.items.insert("memo".into(), item("memo", "メモ"));
+        w.player.location = 1;
+        let moved = [GameEvent::Moved { direction: Direction::East, to: 1 }];
+        assert_eq!(turn_rules(&w, &moved).required, ["屋上", "扉", "メモ"]);
+
+        w.player.location = 0;
+        let opened = [GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec!["key".into()] }];
+        assert_eq!(turn_rules(&w, &opened).required, ["机", "鍵"]);
+        assert_eq!(turn_rules(&w, &[GameEvent::Taken { item: "key".into() }]).required, ["鍵"]);
+        assert_eq!(turn_rules(&w, &[GameEvent::Locked { feature: "desk".into() }]).required, ["机"]);
+        assert_eq!(turn_rules(&w, &[GameEvent::Escaped { feature: "door".into() }]).required, ["扉"]);
+        assert!(turn_rules(&w, &[GameEvent::OutOfTurns]).required.is_empty());
+    }
+
+    #[test]
+    fn acceptable_turn_needs_every_required_term() {
+        let w = test_world();
+        let rules = turn_rules(&w, &[GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec!["key".into()] }]);
+        assert!(is_acceptable_turn("机の引き出しから、鍵が出てきた。", &rules));
+        assert!(!is_acceptable_turn("机の引き出しが開いた。", &rules));
+    }
+
+    #[test]
+    fn acceptable_turn_rejects_questions_and_long_text() {
+        let w = test_world();
+        let rules = turn_rules(&w, &[GameEvent::Looked]);
+        assert!(is_acceptable_turn("喫茶店。机が一つ。", &rules));
+        assert!(!is_acceptable_turn("喫茶店。机が一つ。どうする？", &rules));
+        assert!(!is_acceptable_turn("喫茶店。机が一つ。どうする?", &rules));
+        let long = format!("喫茶店。机。{}", "あ".repeat(TURN_MAX_CHARS));
+        assert!(!is_acceptable_turn(&long, &rules));
+    }
+
+    #[test]
+    fn acceptable_turn_allows_only_real_directions() {
+        let mut w = test_world();
+        w.player.location = 1;
+        let rules = turn_rules(&w, &[GameEvent::Moved { direction: Direction::East, to: 1 }]);
+        // East: the way the player came. West: the only exit from here.
+        assert!(is_acceptable_turn("東へ抜けると屋上だった。扉が見える。", &rules));
+        assert!(is_acceptable_turn("屋上。西に戻る階段と、扉がある。", &rules));
+        assert!(!is_acceptable_turn("屋上。北の空が白む。扉がある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉の南へ風が抜ける。", &rules));
+    }
+
+    #[test]
+    fn acceptable_turn_rejects_interactions_the_player_did_not_make() {
+        let mut w = test_world();
+        w.rooms[1].features.push(container("hole", "開いたマンホール", &[], None));
+        w.player.location = 1;
+        let rules = turn_rules(&w, &[GameEvent::Moved { direction: Direction::East, to: 1 }]);
+        // A name that happens to contain 開い is fine; opening or pressing is not.
+        assert!(is_acceptable_turn("屋上。扉と開いたマンホールがある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉が開いている。開いたマンホールもある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉のボタンを押した。開いたマンホールがある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉の呼び鈴が鳴り響く。開いたマンホールがある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉が静かに動き出した。開いたマンホールがある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉に手をかけた。開いたマンホールがある。", &rules));
+        assert!(!is_acceptable_turn("屋上。扉に触れると冷たい。開いたマンホールがある。", &rules));
+    }
+
+    #[test]
+    fn acceptable_escape_does_not_restart_the_loop() {
+        let w = test_world();
+        let rules = turn_rules(&w, &[GameEvent::Escaped { feature: "door".into() }]);
+        assert!(is_acceptable_turn("扉が開き、朝の光が差し込んだ。", &rules));
+        assert!(!is_acceptable_turn("扉が開き、朝の光が差し込んだ。再び同じ夜が始まる。", &rules));
+        assert!(!is_acceptable_turn("扉が開いた。だが影が近づいてくる。", &rules));
+        assert!(!is_acceptable_turn("扉が開き、朝の光が差し込んだ。ループが続く。", &rules));
+        assert!(!is_acceptable_turn("扉が開いた。だが夜はまだ終わらない。", &rules));
+    }
+
+    #[test]
+    fn narration_joins_lines_into_one_paragraph() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["喫茶店。  \n\n 机がある。"]);
+        assert_eq!(narrate_turn(Some(&llm), &w, "見る", &[GameEvent::Looked]), "喫茶店。机がある。");
+    }
+
+    #[test]
+    fn narration_drops_markdown_emphasis() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["**喫茶店**。*机*がある。"]);
+        assert_eq!(narrate_turn(Some(&llm), &w, "見る", &[GameEvent::Looked]), "喫茶店。机がある。");
+    }
+
+    #[test]
+    fn narrate_turn_retries_once_then_falls_back_to_facts() {
+        let w = test_world();
+        let events = [GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec!["key".into()] }];
+        let llm = MockLlmClient::with_responses(["机が開いた。", "机の中に鍵があった。"]);
+        assert_eq!(narrate_turn(Some(&llm), &w, "机を調べる", &events), "机の中に鍵があった。");
+        assert_eq!(llm.requests().len(), 2);
+
+        let llm = MockLlmClient::with_responses(["机が開いた。", "何かが光った？"]);
+        assert_eq!(narrate_turn(Some(&llm), &w, "机を調べる", &events), fact_lines(&w, &events).join("\n"));
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[test]
+    fn narration_is_trimmed() {
+        let w = test_world();
+        let llm = MockLlmClient::with_responses(["喫茶店。机がある。  \n"]);
+        assert_eq!(narrate_turn(Some(&llm), &w, "見る", &[GameEvent::Looked]), "喫茶店。机がある。");
     }
 
     #[test]
@@ -284,6 +532,33 @@ mod tests {
             let hit = INTRO_FORBIDDEN_PHRASES.iter().find(|p| intro.contains(*p));
             assert!(hit.is_none(), "seed {seed}: {hit:?} in {intro}");
         }
+    }
+
+    /// Plays the optimal route with the real `fm` and prints every narration.
+    #[test]
+    #[ignore = "requires macOS 27 fm with the license agreed"]
+    fn live_fm_turn_narration_samples() {
+        use crate::game::engine::apply;
+        use crate::game::generator::generate;
+        use crate::game::solver::shortest_plan;
+        use crate::llm::fm::FmClient;
+        let llm = FmClient::system();
+        let (mut total, mut fallbacks) = (0, 0);
+        for seed in 0..4 {
+            let mut w = generate(seed);
+            println!("=== seed {seed} / {}", w.tone.label());
+            for step in shortest_plan(&w).unwrap() {
+                let events = apply(&mut w, &step.command()).events;
+                let text = narrate_turn(Some(&llm), &w, &format!("{step:?}"), &events);
+                let facts = fact_lines(&w, &events).join("\n");
+                let fell_back = text == facts;
+                total += 1;
+                fallbacks += usize::from(fell_back);
+                println!("--- {step:?}{}\nGM: {text:?}", if fell_back { " [FALLBACK]" } else { "" });
+                assert!(fell_back || is_acceptable_turn(&text, &turn_rules(&w, &events)));
+            }
+        }
+        println!("fallbacks: {fallbacks}/{total}");
     }
 
     #[test]

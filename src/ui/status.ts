@@ -1,5 +1,6 @@
 import type { GameStatus, GameView } from "../types";
 import { el } from "./dom";
+import { renderMap } from "./map";
 
 const LOW_TURNS = 3;
 
@@ -42,6 +43,12 @@ function turnsSection(view: GameView): HTMLElement {
   return section;
 }
 
+function mapSection(view: GameView): HTMLElement {
+  const section = el("section", "status__section");
+  section.append(el("h2", "status__heading", "近傍マップ"), renderMap(view.map));
+  return section;
+}
+
 function inventorySection(view: GameView): HTMLElement {
   const section = el("section", "status__section");
   const list = el("ul", "status__inventory");
@@ -71,5 +78,5 @@ export function renderStatus(root: HTMLElement, view: GameView): void {
     row("AI", field("mode", view.llmEnabled ? "fm" : "簡易モード")),
     row("シード", field("seed", String(view.seed))),
   );
-  root.replaceChildren(location, turnsSection(view), inventorySection(view), meta);
+  root.replaceChildren(location, mapSection(view), turnsSection(view), inventorySection(view), meta);
 }

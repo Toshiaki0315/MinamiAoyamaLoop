@@ -2,7 +2,7 @@
 //! schema, falling back to the rule-based parser.
 
 use crate::game::command::{intent_schema, parse_intent_json, parse_rule_based, Action, Command};
-use crate::game::model::{names_match, normalize, Feature, GameWorld};
+use crate::game::model::{names_match, normalize, Direction, Feature, GameWorld};
 use crate::llm::{LlmClient, LlmError, LlmRequest};
 
 pub const INTERPRETER_INSTRUCTIONS: &str = "あなたはレトロなテキストアドベンチャーのコマンド解析器です。\
@@ -71,6 +71,12 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
         return Interpretation::Fallback(offline());
     };
     let command = sanitize(command, world);
+    if is_move_without_direction(&command) {
+        let rescued = offline();
+        if rescued.action == Action::Move && !is_move_without_direction(&rescued) {
+            return Interpretation::Fallback(rescued);
+        }
+    }
     if command.action != Action::Unknown {
         return Interpretation::Llm(command);
     }
@@ -79,6 +85,11 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
         return Interpretation::Llm(command);
     }
     Interpretation::Fallback(rescued)
+}
+
+/// fm sometimes puts an object in the room as the target of a move.
+fn is_move_without_direction(command: &Command) -> bool {
+    command.action == Action::Move && command.target.as_deref().and_then(Direction::parse).is_none()
 }
 
 /// Corrects common quirks in the LLM's structured output using the world
@@ -185,6 +196,28 @@ mod tests {
         let got = interpret(&llm, &test_world(), "つくえをしらべる");
         assert_eq!(got, Interpretation::Llm(Command::new(Action::Inspect).with_target("desk")));
         assert_eq!(llm.requests().len(), 1);
+    }
+
+    #[test]
+    fn move_toward_an_object_uses_the_direction_in_the_input() {
+        // Seen with the real fm: 「北へ行く」 → {"action":"move","target":"jukebox"}.
+        let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "東へ行く");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Move).with_target("east")));
+    }
+
+    #[test]
+    fn move_with_a_direction_is_kept() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"east"}"#]);
+        let got = interpret(&llm, &test_world(), "ひがし");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Move).with_target("east")));
+    }
+
+    #[test]
+    fn move_without_a_direction_anywhere_is_left_to_the_engine() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "机のほうへ行く");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Move).with_target("desk")));
     }
 
     #[test]
@@ -339,14 +372,16 @@ mod tests {
         use crate::llm::fm::FmClient;
         type Expect = fn(&GameEvent) -> bool;
         let llm = FmClient::system();
-        let cases: [(&str, Expect); 2] = [
+        let cases: [(&str, Expect); 3] = [
             ("百円玉をロッカーに入れる", |e| matches!(e, GameEvent::Opened { feature, .. } if feature == "coinlocker")),
             ("赤いボタンを押す", |e| matches!(e, GameEvent::Died { .. })),
+            ("東へ行く", |e| matches!(e, GameEvent::Moved { to: 1, .. })),
         ];
         for (input, expected) in cases {
             let mut w = lobby();
             let interpretation = interpret(&llm, &w, input);
-            assert!(matches!(interpretation, Interpretation::Llm(_)), "{input}: {interpretation:?}");
+            let answered = !matches!(interpretation, Interpretation::Unavailable { .. });
+            assert!(answered, "{input}: {interpretation:?}");
             let events = apply(&mut w, interpretation.command()).events;
             assert!(events.iter().any(expected), "{input}: {interpretation:?} -> {events:?}");
         }

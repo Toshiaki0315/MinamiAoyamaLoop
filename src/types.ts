@@ -19,6 +19,14 @@ export interface ItemView {
   description: string;
 }
 
+export type Direction = "north" | "east" | "south" | "west";
+
+export interface MapCell {
+  kind: "empty" | "unknown" | "visited" | "current";
+  name: string | null;
+  exits: Direction[];
+}
+
 export interface GameView {
   seed: number;
   tone: string;
@@ -30,6 +38,8 @@ export interface GameView {
   inventory: ItemView[];
   status: GameStatus;
   llmEnabled: boolean;
+  /** 3×3 nearby map, row by row from the north-west. */
+  map: MapCell[];
 }
 
 export interface TurnResponse {

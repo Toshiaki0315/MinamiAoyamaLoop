@@ -10,16 +10,20 @@ export interface AppElements {
   input: HTMLInputElement;
   sendButton: HTMLButtonElement;
   newGameButton: HTMLButtonElement;
+  /** Restarts the same seed; shown only after a failed run. */
+  retryButton: HTMLButtonElement;
 }
 
 const PLACEHOLDER_PLAYING = "例: つくえを しらべる / 北へ行く / かぎを とびらに つかう";
-const PLACEHOLDER_OVER = "ゲーム終了。「新しいゲーム」で再挑戦できます";
+const PLACEHOLDER_ESCAPED = "ゲーム終了。「新しいゲーム」で次のループへ";
+const PLACEHOLDER_FAILED = "ゲーム終了。「同じマップで再挑戦」か「新しいゲーム」を選べます";
 
 /** Wires the chat UI to the game backend. */
 export class App {
   private readonly timeline: ChatTimeline;
   private readonly history = new CommandHistory();
   private pending = false;
+  private seed: number | undefined;
 
   constructor(
     private readonly api: GameApi,
@@ -37,6 +41,7 @@ export class App {
     });
     this.el.input.addEventListener("keydown", (event) => this.onKeyDown(event));
     this.el.newGameButton.addEventListener("click", () => void this.start());
+    this.el.retryButton.addEventListener("click", () => void this.start(this.seed));
   }
 
   async start(seed?: number): Promise<void> {
@@ -73,8 +78,10 @@ export class App {
 
   private updateState(view: GameView): void {
     renderStatus(this.el.status, view);
-    const over = view.status.type !== "playing";
-    this.el.input.placeholder = over ? PLACEHOLDER_OVER : PLACEHOLDER_PLAYING;
+    this.seed = view.seed;
+    const failed = view.status.type === "dead" || view.status.type === "outOfTurns";
+    this.el.retryButton.hidden = !failed;
+    this.el.input.placeholder = placeholder(view);
   }
 
   private setBusy(busy: boolean): void {
@@ -82,6 +89,7 @@ export class App {
     this.el.input.disabled = busy;
     this.el.sendButton.disabled = busy;
     this.el.newGameButton.disabled = busy;
+    this.el.retryButton.disabled = busy;
     if (busy) {
       this.timeline.showTyping();
       return;
@@ -100,6 +108,17 @@ export class App {
     if (value === undefined) return;
     event.preventDefault();
     this.el.input.value = value;
+  }
+}
+
+function placeholder(view: GameView): string {
+  switch (view.status.type) {
+    case "playing":
+      return PLACEHOLDER_PLAYING;
+    case "escaped":
+      return PLACEHOLDER_ESCAPED;
+    default:
+      return PLACEHOLDER_FAILED;
   }
 }
 

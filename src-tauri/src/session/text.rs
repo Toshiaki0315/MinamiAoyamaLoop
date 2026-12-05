@@ -30,7 +30,7 @@ pub fn fact_lines(world: &GameWorld, events: &[GameEvent]) -> Vec<String> {
     events.iter().flat_map(|e| event_lines(world, e)).collect()
 }
 
-fn feature_name(world: &GameWorld, id: &str) -> String {
+pub(crate) fn feature_name(world: &GameWorld, id: &str) -> String {
     world
         .rooms
         .iter()

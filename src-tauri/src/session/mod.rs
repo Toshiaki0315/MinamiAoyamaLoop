@@ -1,16 +1,18 @@
 //! Game session: ties the engine, the LLM interpreter and the narrator together.
 
 pub mod interpreter;
+pub mod map;
 pub mod narrator;
 pub mod text;
 
 use crate::game::engine;
 use crate::game::generator::generate;
-use crate::game::model::{GameStatus, GameWorld};
+use crate::game::model::{GameStatus, GameWorld, RoomId};
 use crate::game::solver::shortest_plan;
 use crate::llm::LlmClient;
 use interpreter::{interpret, interpret_offline, Interpretation};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,6 +64,8 @@ pub struct GameView {
     pub inventory: Vec<ItemView>,
     pub status: GameStatus,
     pub llm_enabled: bool,
+    /// The 3×3 nearby map, row by row from the north-west.
+    pub map: Vec<map::MapCell>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -76,6 +80,8 @@ pub struct GameSession {
     initial_world: GameWorld,
     llm: Arc<dyn LlmClient>,
     llm_enabled: bool,
+    /// Rooms the player has stood in, for the nearby map.
+    visited: BTreeSet<RoomId>,
 }
 
 impl GameSession {
@@ -84,7 +90,8 @@ impl GameSession {
     }
 
     pub fn from_world(world: GameWorld, llm: Arc<dyn LlmClient>) -> Self {
-        Self { initial_world: world.clone(), world, llm, llm_enabled: true }
+        let visited = BTreeSet::from([world.player.location]);
+        Self { initial_world: world.clone(), world, llm, llm_enabled: true, visited }
     }
 
     pub fn world(&self) -> &GameWorld {
@@ -112,6 +119,7 @@ impl GameSession {
         let command = self.interpret(input, &mut messages);
         let was_over = self.world.status.is_over();
         let result = engine::apply(&mut self.world, &command);
+        self.visited.insert(self.world.player.location);
         let narration = narrator::narrate_turn(self.active_llm(), &self.world, input, &result.events);
         messages.push(ChatMessage::gm(narration));
         messages.extend(
@@ -146,6 +154,7 @@ impl GameSession {
                 .collect(),
             status: world.status.clone(),
             llm_enabled: self.llm_enabled,
+            map: map::nearby_map(world, &self.visited),
         }
     }
 
@@ -247,11 +256,11 @@ mod tests {
     fn submit_runs_llm_command_and_narration() {
         let mock = Arc::new(MockLlmClient::with_responses([
             r#"{"action":"move","target":"east"}"#,
-            "冷たい風が頬を打つ。屋上だ。",
+            "冷たい風が頬を打つ。屋上だ。錆びた扉がある。",
         ]));
         let mut s = session(&mock);
         let r = s.submit("東へ");
-        assert_eq!(texts(&r, MessageKind::Gm), vec!["冷たい風が頬を打つ。屋上だ。".to_string()]);
+        assert_eq!(texts(&r, MessageKind::Gm), vec!["冷たい風が頬を打つ。屋上だ。錆びた扉がある。".to_string()]);
         assert_eq!(texts(&r, MessageKind::System), vec!["残り 9 ターン".to_string()]);
         assert_eq!(r.state.location, "屋上");
         assert_eq!(mock.requests().len(), 2);
@@ -289,6 +298,22 @@ mod tests {
         let mock = MockLlmClient::new();
         mock.push_error(LlmError::Unavailable("off".into()));
         GameSession::from_world(world, Arc::new(mock))
+    }
+
+    #[test]
+    fn view_shows_nearby_map_and_remembers_visited_rooms() {
+        use map::CellKind;
+        let mut s = offline(test_world());
+        let map = s.view().map;
+        assert_eq!(map[4].kind, CellKind::Current);
+        assert_eq!(map[4].name.as_deref(), Some("喫茶店"));
+        assert_eq!(map[5].kind, CellKind::Unknown);
+
+        s.submit("東へ");
+        let map = s.view().map;
+        assert_eq!(map[4].name.as_deref(), Some("屋上"));
+        assert_eq!(map[3].kind, CellKind::Visited);
+        assert_eq!(map[3].name.as_deref(), Some("喫茶店"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Breadth-first solver that proves a generated world can be cleared and
 //! measures the minimum number of turns needed ("par").
 
+use super::command::{Action, Command};
 use super::model::{Direction, FeatureId, FeatureKind, GameWorld, ItemId, RoomId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -13,6 +14,19 @@ pub enum Step {
     Take { item: ItemId },
     /// Use `key` on the exit.
     Escape { feature: FeatureId, key: ItemId },
+}
+
+impl Step {
+    /// The engine command that performs this step.
+    pub fn command(&self) -> Command {
+        match self {
+            Step::Move { direction, .. } => Command::new(Action::Move).with_target(direction.key()),
+            Step::Open { feature, with: None } => Command::new(Action::Inspect).with_target(feature),
+            Step::Open { feature, with: Some(tool) } => Command::new(Action::Use).with_item(tool).with_target(feature),
+            Step::Take { item } => Command::new(Action::Take).with_target(item),
+            Step::Escape { feature, key } => Command::new(Action::Use).with_item(key).with_target(feature),
+        }
+    }
 }
 
 /// An optimal sequence of actions from the world's current state to the
@@ -344,21 +358,11 @@ mod tests {
     /// Following the plan with the real engine escapes.
     #[test]
     fn plan_replays_through_engine() {
-        use crate::game::command::{Action, Command};
         use crate::game::engine::apply;
         for seed in 0..100 {
             let mut w = crate::game::generator::generate(seed);
             for step in shortest_plan(&w).unwrap() {
-                let command = match step {
-                    Step::Move { direction, .. } => Command::new(Action::Move).with_target(direction.key()),
-                    Step::Open { feature, with: None } => Command::new(Action::Inspect).with_target(feature),
-                    Step::Open { feature, with: Some(tool) } => {
-                        Command::new(Action::Use).with_item(tool).with_target(feature)
-                    }
-                    Step::Take { item } => Command::new(Action::Take).with_target(item),
-                    Step::Escape { feature, key } => Command::new(Action::Use).with_item(key).with_target(feature),
-                };
-                apply(&mut w, &command);
+                apply(&mut w, &step.command());
             }
             assert_eq!(w.status, crate::game::model::GameStatus::Escaped, "seed {seed}");
         }

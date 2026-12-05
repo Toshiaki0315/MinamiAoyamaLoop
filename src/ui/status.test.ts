@@ -36,6 +36,14 @@ describe("renderStatus", () => {
     expect(root.textContent).not.toContain("出口");
   });
 
+  it("shows the nearby map right after the location", () => {
+    const root = document.createElement("div");
+    renderStatus(root, sampleView());
+    const sections = Array.from(root.querySelectorAll(".status__section"));
+    expect(sections[1].querySelector(".status__heading")?.textContent).toBe("近傍マップ");
+    expect(sections[1].querySelectorAll("[data-field=map] .map__cell").length).toBe(9);
+  });
+
   it("lists inventory with descriptions as tooltips", () => {
     const root = document.createElement("div");
     renderStatus(root, sampleView());

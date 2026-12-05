@@ -12,7 +12,8 @@ function setupDom(): AppElements {
     <div id="timeline"></div>
     <aside id="status"></aside>
     <form id="form"><input id="input" /><button id="send" type="submit">送信</button></form>
-    <button id="new-game" type="button">New</button>`;
+    <button id="new-game" type="button">New</button>
+    <button id="retry" type="button">Retry</button>`;
   const q = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
   return {
     timeline: q("timeline"),
@@ -21,6 +22,7 @@ function setupDom(): AppElements {
     input: q<HTMLInputElement>("input"),
     sendButton: q<HTMLButtonElement>("send"),
     newGameButton: q<HTMLButtonElement>("new-game"),
+    retryButton: q<HTMLButtonElement>("retry"),
   };
 }
 
@@ -135,5 +137,39 @@ describe("App", () => {
     api.submit.mockResolvedValueOnce(response("脱出した。", { status: { type: "escaped" } }));
     await app.send("鍵を使う");
     expect(els.input.placeholder).toContain("新しいゲーム");
+  });
+
+  it("offers a retry on the same map only after a failed run", async () => {
+    await app.start();
+    expect(els.retryButton.hidden).toBe(true);
+
+    api.submit.mockResolvedValueOnce(response("時間切れ。", { status: { type: "outOfTurns" }, seed: 123 }));
+    await app.send("北");
+    expect(els.retryButton.hidden).toBe(false);
+    expect(els.input.placeholder).toContain("同じマップで再挑戦");
+
+    els.retryButton.click();
+    await vi.waitFor(() => expect(api.newGame).toHaveBeenLastCalledWith(123));
+    await vi.waitFor(() => expect(els.retryButton.hidden).toBe(true));
+  });
+
+  it("offers a retry after dying, but not after escaping", async () => {
+    api.submit.mockResolvedValueOnce(response("床が抜けた。", { status: { type: "dead", cause: "x" } }));
+    await app.send("床を調べる");
+    expect(els.retryButton.hidden).toBe(false);
+
+    api.submit.mockResolvedValueOnce(response("脱出した。", { status: { type: "escaped" } }));
+    await app.send("鍵を使う");
+    expect(els.retryButton.hidden).toBe(true);
+  });
+
+  it("disables the retry button while waiting", async () => {
+    const pending = deferred<TurnResponse>();
+    api.submit.mockReturnValueOnce(pending.promise);
+    const sending = app.send("北");
+    expect(els.retryButton.disabled).toBe(true);
+    pending.resolve(response("北に進んだ。"));
+    await sending;
+    expect(els.retryButton.disabled).toBe(false);
   });
 });

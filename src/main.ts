@@ -16,6 +16,7 @@ window.addEventListener("DOMContentLoaded", () => {
     input: byId<HTMLInputElement>("command-input"),
     sendButton: byId<HTMLButtonElement>("send-button"),
     newGameButton: byId<HTMLButtonElement>("new-game-button"),
+    retryButton: byId<HTMLButtonElement>("retry-button"),
   };
   const app = new App(tauriApi, elements);
   app.bind();
