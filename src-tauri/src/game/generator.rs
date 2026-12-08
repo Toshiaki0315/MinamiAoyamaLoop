@@ -41,6 +41,7 @@ fn build(seed: u64, attempt: u64) -> (GameWorld, u32) {
     builder.place_distractors(&mut rng);
     builder.place_trap(&mut rng);
     let ambush = place_ambush(&mut rng, builder.rooms.len());
+    let stealth = place_stealth(&mut rng);
     let world = GameWorld {
         seed,
         tone,
@@ -51,6 +52,7 @@ fn build(seed: u64, attempt: u64) -> (GameWorld, u32) {
         status: GameStatus::Playing,
         ambush,
         recipes: builder.recipes,
+        stealth,
     };
     (world, extra)
 }
@@ -67,6 +69,16 @@ fn place_ambush(rng: &mut SeededRng, room_count: usize) -> Option<Ambush> {
         text: template.text.into(),
         triggered: false,
     })
+}
+
+/// A quarter of the runs follow the stealth rule. Rolled last, so the rest
+/// of each seed's world stays as it was before the rule existed.
+fn place_stealth(rng: &mut SeededRng) -> Option<Stealth> {
+    if !rng.chance(1, 4) {
+        return None;
+    }
+    let template = rng.choose(content::STEALTH_WATCHERS).expect("stealth watchers");
+    Some(Stealth { watcher: template.watcher.into(), cause: template.cause.into() })
 }
 
 /// Places rooms on a grid by growing a random tree, then adds a few extra
@@ -166,7 +178,7 @@ fn item(template: &ItemTemplate) -> Item {
 }
 
 fn container(template: &FeatureTemplate, contents: Vec<ItemId>, lock: Lock) -> Feature {
-    feature(template, FeatureKind::Container { contents, lock, opened: false })
+    feature(template, FeatureKind::Container { contents, lock, opened: false, ajar: false })
 }
 
 /// A dead end (a room with one way in, never the start) and the way into it
@@ -616,6 +628,28 @@ mod tests {
             assert!(!ambush.triggered);
             assert!(ambush.text.contains(&ambush.threat));
         }
+    }
+
+    #[test]
+    fn some_worlds_have_the_stealth_rule() {
+        let stealthy: Vec<GameWorld> = SEEDS.map(generate).filter(|w| w.stealth.is_some()).collect();
+        let total = SEEDS.count();
+        assert!(stealthy.len() * 8 > total && stealthy.len() * 2 < total, "{}/{total}", stealthy.len());
+        for w in &stealthy {
+            let stealth = w.stealth.as_ref().unwrap();
+            assert!(stealth.cause.contains(&stealth.watcher), "seed {}", w.seed);
+        }
+    }
+
+    #[test]
+    fn stealth_worlds_count_closing_in_their_par() {
+        use crate::game::solver::{shortest_plan, Step};
+        let closes = SEEDS
+            .map(generate)
+            .filter(|w| w.stealth.is_some())
+            .filter(|w| shortest_plan(w).unwrap().iter().any(|s| matches!(s, Step::Close { .. })))
+            .count();
+        assert!(closes > 0, "no stealth seed ever needs to close anything");
     }
 
     #[test]

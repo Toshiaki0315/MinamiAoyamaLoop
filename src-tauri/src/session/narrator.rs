@@ -30,6 +30,9 @@ pub fn is_mechanical(events: &[GameEvent]) -> bool {
                 | GameEvent::NotHeld { .. }
                 | GameEvent::NoExit { .. }
                 | GameEvent::AlreadyHeld { .. }
+                | GameEvent::AlreadyClosed { .. }
+                | GameEvent::CannotClose { .. }
+                | GameEvent::NothingToClose
                 | GameEvent::GameAlreadyOver
         )
     })
@@ -106,7 +109,9 @@ fn event_terms(world: &GameWorld, event: &GameEvent) -> Vec<String> {
         | GameEvent::CannotTake { feature }
         | GameEvent::Blocked { feature, .. }
         | GameEvent::WrongCode { feature, .. }
+        | GameEvent::Closed { feature }
         | GameEvent::Escaped { feature } => vec![feature_name(world, feature)],
+        GameEvent::Spotted { feature, watcher } => vec![feature_name(world, feature), watcher.clone()],
         GameEvent::Cleared { feature, item } => vec![feature_name(world, feature), world.item_name(item)],
         GameEvent::Combined { product, .. } => vec![world.item_name(product)],
         GameEvent::InspectedItem { item } | GameEvent::Taken { item } => vec![world.item_name(item)],
@@ -613,6 +618,20 @@ mod tests {
         assert!(!narrate_ending(None, &w).is_empty());
         w.status = GameStatus::OutOfTurns;
         assert!(!narrate_ending(None, &w).is_empty());
+    }
+
+    #[test]
+    fn closing_and_being_spotted_require_their_names() {
+        let w = test_world();
+        let required = |event: GameEvent| turn_rules(&w, &[event]).required;
+        assert_eq!(required(GameEvent::Closed { feature: "desk".into() }), vec!["机"]);
+        let spotted = GameEvent::Spotted { feature: "desk".into(), watcher: "敵性忍者".into() };
+        assert_eq!(required(spotted.clone()), vec!["机", "敵性忍者"]);
+        assert!(!is_mechanical(&[GameEvent::Closed { feature: "desk".into() }]));
+        assert!(!is_mechanical(&[spotted]));
+        assert!(is_mechanical(&[GameEvent::NothingToClose]));
+        assert!(is_mechanical(&[GameEvent::AlreadyClosed { feature: "desk".into() }]));
+        assert!(is_mechanical(&[GameEvent::CannotClose { feature: "desk".into() }]));
     }
 
     #[test]

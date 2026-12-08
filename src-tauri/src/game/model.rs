@@ -100,8 +100,9 @@ impl Lock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum FeatureKind {
-    /// Holds items until opened.
-    Container { contents: Vec<ItemId>, lock: Lock, opened: bool },
+    /// Holds items until opened. `opened` stays true once the contents are
+    /// out; `ajar` is whether it stands open right now (closing clears it).
+    Container { contents: Vec<ItemId>, lock: Lock, opened: bool, ajar: bool },
     /// Someone (a watchdog, a receptionist...) blocking the way `direction`
     /// until given `wants`, which they keep.
     Guard { direction: Direction, wants: ItemId, cleared: bool, cleared_text: String },
@@ -207,6 +208,17 @@ pub struct Ambush {
     pub triggered: bool,
 }
 
+/// A seed rule in the style of 1980s stealth adventures: someone patrols
+/// the building, and walking out of a room while something in it still
+/// stands open gives the player away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stealth {
+    /// Who notices, e.g. 巡回中の警備員. Announced at the start of the run.
+    pub watcher: String,
+    /// How the run ends when they do.
+    pub cause: String,
+}
+
 /// Two held items that combine into a third ("battery + dead flashlight").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Recipe {
@@ -246,6 +258,8 @@ pub struct GameWorld {
     pub status: GameStatus,
     pub ambush: Option<Ambush>,
     pub recipes: Vec<Recipe>,
+    /// When set, leaving a room with a container standing open is fatal.
+    pub stealth: Option<Stealth>,
 }
 
 impl GameWorld {

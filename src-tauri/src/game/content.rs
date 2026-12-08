@@ -34,6 +34,11 @@ pub struct AmbushTemplate {
 }
 
 /// Two parts that combine into a lock pair's tool (`product`).
+pub struct StealthTemplate {
+    pub watcher: &'static str,
+    pub cause: &'static str,
+}
+
 pub struct RecipeTemplate {
     pub product: &'static str,
     pub parts: [ItemTemplate; 2],
@@ -241,6 +246,13 @@ pub const AMBUSHES: &[AmbushTemplate] = &[
     AmbushTemplate { threat: "黒服の男たち", text: "黒服の男たちに「例のフロッピーはどこだ」と詰め寄られた。人違いだと説明するのに手間取った。" },
 ];
 
+/// Who patrols a stealth seed, and how they end the run.
+pub const STEALTH_WATCHERS: &[StealthTemplate] = &[
+    StealthTemplate { watcher: "巡回中の警備員", cause: "開けっ放しの跡に気づいた巡回中の警備員が警笛を吹いた。たちまち取り押さえられ、夜は終わった。" },
+    StealthTemplate { watcher: "敵性忍者", cause: "開けっ放しの跡を嗅ぎつけた敵性忍者が、音もなく背後に降り立った。気づいたときには簀巻きにされていた。" },
+    StealthTemplate { watcher: "監視カメラ付きのセキュリティ・ロボ", cause: "「異常ヲ検知」——監視カメラ付きのセキュリティ・ロボが赤いランプを回して突進してきた。逃げ場はなかった。" },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +336,15 @@ mod tests {
             assert!(guard.feature.description.contains(hint), "{}", guard.feature.name);
             assert!(guard.cleared_text.contains(guard.bait.name), "{}", guard.feature.name);
         }
+    }
+
+    #[test]
+    fn stealth_watchers_say_who_catches_the_player() {
+        assert!(!STEALTH_WATCHERS.is_empty());
+        for watcher in STEALTH_WATCHERS {
+            assert!(watcher.cause.contains(watcher.watcher), "{}", watcher.watcher);
+        }
+        assert!(STEALTH_WATCHERS.iter().any(|w| w.watcher.contains("敵性忍者")));
     }
 
     #[test]

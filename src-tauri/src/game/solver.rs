@@ -16,6 +16,8 @@ pub enum Step {
     Take { item: ItemId },
     /// Use `item` on `with` to make `product`.
     Combine { item: ItemId, with: ItemId, product: ItemId },
+    /// Shut the container `feature` again (stealth seeds).
+    Close { feature: FeatureId },
     /// Hand `item` to the guard `feature`.
     Give { feature: FeatureId, item: ItemId },
     /// Use `key` on the exit.
@@ -32,6 +34,7 @@ impl Step {
             Step::EnterCode { feature, code } => Command::new(Action::Enter).with_code(code).with_target(feature),
             Step::Take { item } => Command::new(Action::Take).with_target(item),
             Step::Combine { item, with, .. } => Command::new(Action::Use).with_item(item).with_target(with),
+            Step::Close { feature } => Command::new(Action::Close).with_target(feature),
             Step::Give { feature, item } => Command::new(Action::Use).with_item(item).with_target(feature),
             Step::Escape { feature, key } => Command::new(Action::Use).with_item(key).with_target(feature),
         }
@@ -81,13 +84,15 @@ pub fn shortest_solution(world: &GameWorld) -> Option<u32> {
 }
 
 /// Bit sets over the [`Index`]: items held, containers opened / guards
-/// cleared (`done`), and items given away or combined (`used`).
+/// cleared (`done`), items given away or combined (`used`), and containers
+/// standing open right now (`ajar`, tracked only under the stealth rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct State {
     location: RoomId,
     inventory: u64,
     done: u64,
     used: u64,
+    ajar: u64,
 }
 
 impl State {
@@ -101,6 +106,10 @@ impl State {
 
     fn is_done(&self, bit: usize) -> bool {
         self.done & (1 << bit) != 0
+    }
+
+    fn is_ajar(&self, container: usize) -> bool {
+        self.ajar & (1 << container) != 0
     }
 
     /// Gives up the items in `mask` (handed over or combined).
@@ -141,6 +150,8 @@ struct Index {
     recipes: Vec<(usize, usize, usize)>,
     /// `(room, required item bit, feature id)` for every exit.
     exits: Vec<(RoomId, usize, FeatureId)>,
+    /// Leaving a room with a container standing open is fatal.
+    stealth: bool,
 }
 
 impl Index {
@@ -148,11 +159,11 @@ impl Index {
         let items: Vec<ItemId> = world.items.keys().cloned().collect();
         let bit = |id: &ItemId| items.iter().position(|i| i == id);
         let mask = |ids: &[ItemId]| ids.iter().filter_map(bit).fold(0u64, |acc, b| acc | (1 << b));
-        let mut index = Self { items: items.clone(), containers: vec![], guards: vec![], recipes: vec![], exits: vec![] };
+        let mut index = Self { items: items.clone(), containers: vec![], guards: vec![], recipes: vec![], exits: vec![], stealth: world.stealth.is_some() };
         for room in &world.rooms {
             for feature in &room.features {
                 match &feature.kind {
-                    FeatureKind::Container { contents, lock, opened } => {
+                    FeatureKind::Container { contents, lock, opened, .. } => {
                         let lock = match lock {
                             Lock::None => Some(LockInfo::None),
                             Lock::Item { item } => bit(item).map(LockInfo::Item),
@@ -209,7 +220,7 @@ impl Index {
         let opened = self.containers.iter().enumerate().filter(|(_, c)| c.initially_opened).map(|(i, _)| i);
         let cleared = self.guards.iter().enumerate().filter(|(_, g)| g.initially_cleared).map(|(i, _)| self.guard_bit(i));
         let done = opened.chain(cleared).fold(0, |acc, b| acc | (1 << b));
-        State { location: world.player.location, inventory, done, used: 0 }
+        State { location: world.player.location, inventory, done, used: 0, ajar: 0 }
     }
 
     fn escape_step(&self, state: State) -> Option<Step> {
@@ -222,6 +233,7 @@ impl Index {
     fn successors(&self, world: &GameWorld, state: State) -> Vec<(State, Step)> {
         let mut next = self.moves(world, state);
         next.extend(self.openings(state));
+        next.extend(self.closings(state));
         next.extend(self.gifts(state));
         next.extend(self.combinations(state));
         for b in self.takeable(world, state) {
@@ -232,12 +244,20 @@ impl Index {
     }
 
     fn moves(&self, world: &GameWorld, state: State) -> Vec<(State, Step)> {
+        if self.leaving_is_fatal(state) {
+            return Vec::new();
+        }
         world.rooms[state.location]
             .exits
             .iter()
             .filter(|(direction, _)| !self.blocked(state, **direction))
             .map(|(&direction, &to)| (State { location: to, ..state }, Step::Move { direction, to }))
             .collect()
+    }
+
+    /// Under the stealth rule, walking out with something open here is fatal.
+    fn leaving_is_fatal(&self, state: State) -> bool {
+        self.stealth && self.containers.iter().enumerate().any(|(i, c)| c.room == state.location && state.is_ajar(i))
     }
 
     fn blocked(&self, state: State, direction: Direction) -> bool {
@@ -259,9 +279,19 @@ impl Index {
                 LockInfo::Code { code, clues } if state.holds_all(*clues) => Step::EnterCode { feature, code: code.clone() },
                 _ => continue,
             };
-            next.push((State { done: state.done | (1 << i), ..state }, step));
+            let ajar = if self.stealth { state.ajar | (1 << i) } else { state.ajar };
+            next.push((State { done: state.done | (1 << i), ajar, ..state }, step));
         }
         next
+    }
+
+    fn closings(&self, state: State) -> Vec<(State, Step)> {
+        self.containers
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| c.room == state.location && state.is_ajar(*i))
+            .map(|(i, c)| (State { ajar: state.ajar & !(1 << i), ..state }, Step::Close { feature: c.feature.clone() }))
+            .collect()
     }
 
     fn gifts(&self, state: State) -> Vec<(State, Step)> {
@@ -356,6 +386,7 @@ pub(crate) mod fixtures {
             status: GameStatus::Playing,
             ambush: None,
             recipes: vec![],
+            stealth: None,
         }
     }
 
@@ -371,6 +402,7 @@ pub(crate) mod fixtures {
                 contents: contents.iter().map(|c| c.to_string()).collect(),
                 lock: required.map_or(Lock::None, Lock::item),
                 opened: false,
+                ajar: false,
             },
         )
     }
@@ -384,6 +416,7 @@ pub(crate) mod fixtures {
                 contents: contents.iter().map(|c| c.to_string()).collect(),
                 lock: Lock::Code { code: code.into(), clues: clues.iter().map(|c| c.to_string()).collect() },
                 opened: false,
+                ajar: false,
             },
         )
     }
@@ -585,6 +618,54 @@ mod tests {
         assert_eq!(combine.command(), Command::new(Action::Use).with_item("battery").with_target("deadlight"));
         let enter = Step::EnterCode { feature: "safe".into(), code: "2985".into() };
         assert_eq!(enter.command(), Command::new(Action::Enter).with_code("2985").with_target("safe"));
+    }
+
+    fn stealthy(mut w: GameWorld) -> GameWorld {
+        w.stealth = Some(crate::game::model::Stealth { watcher: "警備員".into(), cause: "捕まった。".into() });
+        w
+    }
+
+    /// A: desk holding the key. B: the exit.
+    fn desk_then_exit() -> GameWorld {
+        let mut rooms = corridor(&["A", "B"]);
+        rooms[0].features.push(container("desk", "机", &["key"], None));
+        rooms[1].features.push(exit("key"));
+        world(rooms, vec![item("key", "鍵")], 20)
+    }
+
+    #[test]
+    fn stealth_plans_close_what_they_open_before_leaving() {
+        assert_eq!(shortest_solution(&desk_then_exit()), Some(4));
+        let plan = shortest_plan(&stealthy(desk_then_exit())).expect("solvable");
+        assert_eq!(plan.len(), 5);
+        let close = plan.iter().position(|s| *s == Step::Close { feature: "desk".into() }).expect("closes the desk");
+        let walk = plan.iter().position(|s| matches!(s, Step::Move { .. })).unwrap();
+        assert!(close < walk, "{plan:?}");
+    }
+
+    #[test]
+    fn stealth_needs_no_close_in_the_exit_room() {
+        let mut rooms = corridor(&["A"]);
+        rooms[0].features.push(container("desk", "机", &["key"], None));
+        rooms[0].features.push(exit("key"));
+        let w = stealthy(world(rooms, vec![item("key", "鍵")], 20));
+        assert_eq!(shortest_solution(&w), Some(3));
+    }
+
+    #[test]
+    fn close_steps_map_to_engine_commands() {
+        let close = Step::Close { feature: "desk".into() };
+        assert_eq!(close.command(), Command::new(Action::Close).with_target("desk"));
+    }
+
+    #[test]
+    fn stealth_plans_replay_through_the_engine() {
+        use crate::game::engine::apply;
+        let mut w = stealthy(desk_then_exit());
+        for step in shortest_plan(&w).unwrap() {
+            apply(&mut w, &step.command());
+        }
+        assert_eq!(w.status, crate::game::model::GameStatus::Escaped);
     }
 
     #[test]

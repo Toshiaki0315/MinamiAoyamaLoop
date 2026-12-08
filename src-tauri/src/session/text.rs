@@ -8,9 +8,9 @@ use crate::game::solver::Step;
 
 pub const HELP_TEXT: &str = "自由な日本語で行動を入力できます。例:「北へ行く」「机を調べる」「鍵を取る」「鍵を扉に使う」「持ち物」「まわりを見る」。\
 道具は組み合わせられることがあり（「乾電池を懐中電灯と組み合わせる」）、番人には物を渡せます（「ソーセージを番犬に渡す」）。\
-番号の錠には「金庫に1985と入力」のように入力します。\
-英語の LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR / INVENTORY も通じます。\
-移動・調べる・取る・使うは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
+番号の錠には「金庫に1985と入力」のように入力します。開けた物は「金庫を閉める」で閉められます。\
+英語の LOOK / GO NORTH / TAKE KEY / USE KEY ON DOOR / CLOSE SAFE / INVENTORY も通じます。\
+移動・調べる・取る・使う・閉めるは1ターン消費します。ターンが尽きる前に出口から脱出しましょう。";
 
 /// Factual description of the current room.
 pub fn room_facts(world: &GameWorld) -> Vec<String> {
@@ -65,6 +65,21 @@ fn is_code_lock(world: &GameWorld, id: &str) -> bool {
     find_feature(world, id).is_some_and(|f| matches!(f.kind, FeatureKind::Container { lock: Lock::Code { .. }, .. }))
 }
 
+fn is_ajar(world: &GameWorld, id: &str) -> bool {
+    find_feature(world, id).is_some_and(|f| matches!(f.kind, FeatureKind::Container { ajar: true, .. }))
+}
+
+/// The stealth rule, announced at the start of a stealth seed and repeated
+/// in its help, so that the instant death is fair.
+pub fn stealth_notice(world: &GameWorld) -> Option<String> {
+    let stealth = world.stealth.as_ref()?;
+    Some(format!(
+        "⚠ 隠密ルール: この夜は{}が見回っている。開けた物を閉めずに部屋を出ると気づかれ、即 GAME OVER。\
+出る前に「〇〇を閉める」（1ターン）で元に戻しておこう。",
+        stealth.watcher
+    ))
+}
+
 fn cleared_text(world: &GameWorld, id: &str) -> String {
     match find_feature(world, id).map(|f| &f.kind) {
         Some(FeatureKind::Guard { cleared_text, .. }) => cleared_text.clone(),
@@ -94,9 +109,20 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
             format!("{}を調べた。{}", world.item_name(item), description)
         }
         GameEvent::Opened { feature, with, revealed } => opened_line(world, feature, with, revealed),
-        GameEvent::AlreadyOpened { feature } => {
+        GameEvent::AlreadyOpened { feature } if is_ajar(world, feature) => {
             format!("{}はもう開いている。これ以上は何もない。", feature_name(world, feature))
         }
+        GameEvent::AlreadyOpened { feature } => {
+            format!("{}はもう開けて閉めてある。中にはもう何もない。", feature_name(world, feature))
+        }
+        GameEvent::Closed { feature } => format!("{}を閉めた。", feature_name(world, feature)),
+        GameEvent::AlreadyClosed { feature } => format!("{}は閉まっている。", feature_name(world, feature)),
+        GameEvent::CannotClose { feature } => format!("{}は閉められる物ではない。", feature_name(world, feature)),
+        GameEvent::NothingToClose => "ここに開いたままの物はない。".to_string(),
+        GameEvent::Spotted { feature, watcher } => format!(
+            "{}を開けっ放しにしたまま部屋を出ようとした瞬間、{watcher}に気づかれた。",
+            feature_name(world, feature)
+        ),
         GameEvent::Locked { feature } => format!(
             "{}は開かない。{}{}",
             feature_name(world, feature),
@@ -145,7 +171,10 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
             "時計の針が一周し、景色がぐにゃりと歪む。気がつけば、また同じ夜の始まりに立っていた。".to_string()
         }
         GameEvent::ShowInventory => inventory_line(world),
-        GameEvent::ShowHelp => HELP_TEXT.to_string(),
+        GameEvent::ShowHelp => match stealth_notice(world) {
+            Some(rule) => format!("{HELP_TEXT}\n{rule}"),
+            None => HELP_TEXT.to_string(),
+        },
         GameEvent::NotUnderstood => {
             "その言葉はうまく理解できなかった。「調べる」「取る」「使う」「北へ行く」などと入力してみよう。".to_string()
         }
@@ -238,6 +267,7 @@ pub fn command_echo(world: &GameWorld, command: &Command) -> String {
         Action::Inventory => "INVENTORY".to_string(),
         Action::Help => "HELP".to_string(),
         Action::Unknown => "???".to_string(),
+        Action::Close => format!("CLOSE {}", name(&command.target).unwrap_or_default()).trim_end().to_string(),
         Action::Move => {
             let direction = command.target.as_deref().and_then(Direction::parse);
             format!("GO {}", direction.map_or("?".to_string(), |d| d.key().to_ascii_uppercase()))
@@ -292,6 +322,7 @@ fn step_command(world: &GameWorld, step: &Step) -> String {
         }
         Step::EnterCode { feature, code } => format!("{}に「{code}」と入力する", feature_name(world, feature)),
         Step::Take { item } => format!("{}を取る", world.item_name(item)),
+        Step::Close { feature } => format!("{}を閉める", feature_name(world, feature)),
         Step::Combine { item, with, .. } => {
             format!("{}を{}と組み合わせる", world.item_name(item), world.item_name(with))
         }
@@ -422,6 +453,11 @@ mod tests {
             GameEvent::ShowHelp,
             GameEvent::NotUnderstood,
             GameEvent::GameAlreadyOver,
+            GameEvent::Closed { feature: "desk".into() },
+            GameEvent::AlreadyClosed { feature: "desk".into() },
+            GameEvent::CannotClose { feature: "door".into() },
+            GameEvent::NothingToClose,
+            GameEvent::Spotted { feature: "desk".into(), watcher: "警備員".into() },
         ];
         for e in &events {
             let lines = fact_lines(&w, std::slice::from_ref(e));
@@ -565,6 +601,61 @@ mod tests {
         use crate::game::command::{Action, Command};
         assert_eq!(command_echo(&w, &Command::new(Action::Enter).with_code("２９８５").with_target("safe")), "ENTER 2985 ON 金庫");
         assert_eq!(command_echo(&w, &Command::new(Action::Enter)), "ENTER ?");
+    }
+
+    fn stealthy(mut w: GameWorld) -> GameWorld {
+        w.stealth = Some(Stealth { watcher: "巡回中の警備員".into(), cause: "取り押さえられた。".into() });
+        w
+    }
+
+    fn set_desk(w: &mut GameWorld, now_open: bool) {
+        if let FeatureKind::Container { opened, ajar, .. } = &mut w.rooms[0].features[0].kind {
+            *opened = true;
+            *ajar = now_open;
+        }
+    }
+
+    #[test]
+    fn closing_events_have_their_own_lines() {
+        let mut w = test_world();
+        assert_eq!(line(&w, GameEvent::Closed { feature: "desk".into() }), "机を閉めた。");
+        assert_eq!(line(&w, GameEvent::AlreadyClosed { feature: "safe".into() }), "金庫は閉まっている。");
+        assert_eq!(line(&w, GameEvent::CannotClose { feature: "door".into() }), "扉は閉められる物ではない。");
+        assert_eq!(line(&w, GameEvent::NothingToClose), "ここに開いたままの物はない。");
+        set_desk(&mut w, true);
+        assert!(line(&w, GameEvent::AlreadyOpened { feature: "desk".into() }).contains("もう開いている"));
+        set_desk(&mut w, false);
+        assert_eq!(line(&w, GameEvent::AlreadyOpened { feature: "desk".into() }), "机はもう開けて閉めてある。中にはもう何もない。");
+    }
+
+    #[test]
+    fn being_spotted_names_what_was_left_open_and_who_noticed() {
+        let w = stealthy(test_world());
+        let text = line(&w, GameEvent::Spotted { feature: "desk".into(), watcher: "巡回中の警備員".into() });
+        assert!(text.contains("机") && text.contains("巡回中の警備員") && text.contains("開けっ放し"), "{text}");
+    }
+
+    #[test]
+    fn the_stealth_rule_is_announced_and_repeated_in_help() {
+        assert_eq!(stealth_notice(&test_world()), None);
+        let w = stealthy(test_world());
+        let notice = stealth_notice(&w).expect("stealth seeds announce the rule");
+        for word in ["巡回中の警備員", "閉めずに部屋を出る", "GAME OVER", "閉める"] {
+            assert!(notice.contains(word), "{word}: {notice}");
+        }
+        assert!(line(&w, GameEvent::ShowHelp).contains(&notice));
+        assert_eq!(line(&test_world(), GameEvent::ShowHelp), HELP_TEXT);
+    }
+
+    #[test]
+    fn closing_is_echoed_and_listed_in_the_model_answer() {
+        use crate::game::command::{Action, Command};
+        let w = test_world();
+        assert_eq!(command_echo(&w, &Command::new(Action::Close).with_target("safe")), "CLOSE 金庫");
+        assert_eq!(command_echo(&w, &Command::new(Action::Close)), "CLOSE");
+        let plan = [Step::Open { feature: "desk".into(), with: None }, Step::Close { feature: "desk".into() }];
+        assert!(model_answer(&w, &plan).contains("2. 机を閉める"));
+        assert!(HELP_TEXT.contains("閉める") && HELP_TEXT.contains("CLOSE"));
     }
 
     #[test]

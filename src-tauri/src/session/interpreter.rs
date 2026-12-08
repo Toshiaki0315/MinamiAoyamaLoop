@@ -11,6 +11,7 @@ target と item には、候補リストにある ID をそのまま使ってく
 番人に物を渡す（「ソーセージを番犬に渡す」）は use で、item に渡す物、target に番人を入れます。\
 所持品どうしを組み合わせる（「乾電池を懐中電灯と組み合わせる」）も use で、item と target に所持品の ID を入れます。\
 番号を入力する（「金庫に2985と入力」「ENTER 2985」）は enter で、code に数字、target に入力先を入れます。\
+開けた物を閉める（「金庫を閉める」「CLOSE SAFE」）は close で、target に閉める物を入れます。\
 移動の target は north / east / south / west のいずれかです。\
 解釈できない場合は action を unknown にしてください。";
 
@@ -94,11 +95,11 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
 }
 
 /// A rule-based reading backed by an explicit word: a direction, or a verb
-/// such as 押す / 取る / 入力 (a bare object name only gives inspect).
+/// such as 押す / 取る / 入力 / 閉める (a bare object name only gives inspect).
 fn is_clear_reading(command: &Command) -> bool {
     match command.action {
         Action::Move => !is_move_without_direction(command),
-        Action::Use | Action::Take | Action::Enter => true,
+        Action::Use | Action::Take | Action::Enter | Action::Close => true,
         _ => false,
     }
 }
@@ -203,6 +204,7 @@ mod tests {
         let req = build_request(&test_world(), "x");
         assert_eq!(req.instructions.as_deref(), Some(INTERPRETER_INSTRUCTIONS));
         assert!(INTERPRETER_INSTRUCTIONS.contains("GO NORTH"), "English input is welcome");
+        assert!(INTERPRETER_INSTRUCTIONS.contains("「金庫を閉める」") && INTERPRETER_INSTRUCTIONS.contains("close"));
         let schema: serde_json::Value = serde_json::from_str(req.schema.as_deref().unwrap()).unwrap();
         assert_eq!(schema, intent_schema());
     }
@@ -229,6 +231,16 @@ mod tests {
         let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
         let got = interpret(&llm, &test_world(), "机を押す");
         assert_eq!(got, Interpretation::Fallback(Command::new(Action::Use).with_target("desk")));
+    }
+
+    #[test]
+    fn closing_is_read_from_the_llm_or_rescued_from_a_stray_move() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"close","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "机を閉める");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Close).with_target("desk")));
+        let llm = MockLlmClient::with_responses([r#"{"action":"move","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "机を閉める");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Close).with_target("desk")));
     }
 
     #[test]

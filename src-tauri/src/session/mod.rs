@@ -108,7 +108,9 @@ impl GameSession {
             self.world.tone.label(),
             self.world.max_turns
         );
-        self.respond(vec![ChatMessage::gm(intro), ChatMessage::system(goal)])
+        let mut messages = vec![ChatMessage::gm(intro), ChatMessage::system(goal)];
+        messages.extend(text::stealth_notice(&self.world).map(ChatMessage::system));
+        self.respond(messages)
     }
 
     /// Handles one line of player input.
@@ -253,6 +255,33 @@ mod tests {
         let system = texts(&r, MessageKind::System).join("\n");
         assert!(system.contains("10 ターン"));
         assert!(system.contains("ハードボイルド"));
+    }
+
+    #[test]
+    fn stealth_seeds_announce_the_rule_at_the_start() {
+        use crate::game::model::Stealth;
+        let plain = offline(test_world()).start();
+        assert!(!texts(&plain, MessageKind::System).join("\n").contains("閉め"));
+        let mut w = test_world();
+        w.stealth = Some(Stealth { watcher: "敵性忍者".into(), cause: "敵性忍者に簀巻きにされた。".into() });
+        let r = offline(w).start();
+        let system = texts(&r, MessageKind::System);
+        assert_eq!(system.len(), 2, "{system:?}");
+        assert!(system[1].contains("敵性忍者") && system[1].contains("閉めずに部屋を出る"), "{system:?}");
+    }
+
+    #[test]
+    fn stealth_leaving_something_open_ends_the_run_with_the_model_answer() {
+        use crate::game::model::Stealth;
+        let mut w = test_world();
+        w.stealth = Some(Stealth { watcher: "敵性忍者".into(), cause: "敵性忍者に簀巻きにされた。".into() });
+        let mut s = offline(w);
+        s.submit("机を調べる");
+        let r = s.submit("東へ行く");
+        assert!(matches!(r.state.status, GameStatus::Dead { .. }));
+        assert!(texts(&r, MessageKind::Gm)[0].contains("敵性忍者"));
+        let answer = texts(&r, MessageKind::Solution).join("");
+        assert!(answer.contains("机を閉める"), "{answer}");
     }
 
     #[test]
