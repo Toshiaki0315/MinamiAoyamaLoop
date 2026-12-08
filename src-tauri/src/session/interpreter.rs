@@ -1,7 +1,7 @@
 //! Turns free-form player input into a [`Command`] using the LLM with a JSON
 //! schema, falling back to the rule-based parser.
 
-use crate::game::command::{intent_schema, parse_intent_json, parse_rule_based, Action, Command};
+use crate::game::command::{intent_schema, mentioned_ids, parse_intent_json, parse_rule_based, Action, Command};
 use crate::game::model::{names_match, normalize, Direction, Feature, GameWorld};
 use crate::llm::{LlmClient, LlmError, LlmRequest};
 
@@ -84,6 +84,12 @@ pub fn interpret(llm: &dyn LlmClient, world: &GameWorld, input: &str) -> Interpr
             return Interpretation::Fallback(rescued);
         }
     }
+    if command.action != Action::Unknown && !is_grounded(&command, world, input) {
+        let rescued = offline();
+        if rescued.action != Action::Unknown && rescued.target.is_some() {
+            return Interpretation::Fallback(rescued);
+        }
+    }
     if command.action != Action::Unknown {
         return Interpretation::Llm(command);
     }
@@ -102,6 +108,37 @@ fn is_clear_reading(command: &Command) -> bool {
         Action::Use | Action::Take | Action::Enter | Action::Close => true,
         _ => false,
     }
+}
+
+/// Actions about one object, which the player has to name themself.
+const SINGLE_OBJECT_ACTIONS: &[Action] = &[Action::Take, Action::Inspect, Action::Close];
+
+/// Whether the LLM's target is something real that the player asked about.
+/// fm sometimes answers with an English word that is no id at all
+/// (「傘立てを調べる」 → umbrella) or swaps in another candidate
+/// (「フロッピーを取る」 → 本棚). Moves are checked separately.
+fn is_grounded(command: &Command, world: &GameWorld, input: &str) -> bool {
+    let Some(target) = command.target.as_deref() else { return true };
+    if command.action == Action::Move {
+        return true;
+    }
+    let Some(id) = resolve(world, target) else { return false };
+    if !SINGLE_OBJECT_ACTIONS.contains(&command.action) {
+        return true;
+    }
+    let mentioned = mentioned_ids(input, world);
+    mentioned.is_empty() || mentioned.contains(&id)
+}
+
+/// The id `name` stands for: a direction, a feature here, or an item.
+fn resolve(world: &GameWorld, name: &str) -> Option<String> {
+    if let Some(direction) = Direction::parse(name) {
+        return Some(direction.key().to_string());
+    }
+    if let Some(feature) = feature_here(world, name) {
+        return Some(feature.id.clone());
+    }
+    world.items.values().find(|i| names_match(name, &i.id, &i.name, &i.aliases)).map(|i| i.id.clone())
 }
 
 /// fm sometimes puts an object in the room as the target of a move.
@@ -301,6 +338,44 @@ mod tests {
     }
 
     #[test]
+    fn a_take_aimed_at_something_not_mentioned_is_read_from_the_input() {
+        // Seen with the real fm: 「フロッピーを取る」 → {"action":"take","target":"本棚"}.
+        let llm = MockLlmClient::with_responses([r#"{"action":"take","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "写真を取る");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Take).with_target("photo")));
+    }
+
+    #[test]
+    fn a_target_that_names_nothing_is_read_from_the_input() {
+        // Seen with the real fm: 「傘立てを調べる」 → {"action":"inspect","target":"umbrella"}.
+        let llm = MockLlmClient::with_responses([r#"{"action":"inspect","target":"table"}"#]);
+        let got = interpret(&llm, &test_world(), "机を調べる");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Inspect).with_target("desk")));
+    }
+
+    #[test]
+    fn llm_targets_are_kept_when_the_input_names_nothing_or_they_were_inferred() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"take","target":"photo"}"#]);
+        let got = interpret(&llm, &test_world(), "それを拾う");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Take).with_target("photo")));
+        // The name of a feature instead of its id is fine.
+        let llm = MockLlmClient::with_responses([r#"{"action":"inspect","target":"机"}"#]);
+        let got = interpret(&llm, &test_world(), "つくえを見る");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Inspect).with_target("机")));
+        // Using a held item on a feature the player did not name is a fair guess.
+        let llm = MockLlmClient::with_responses([r#"{"action":"use","item":"memo","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "メモを使う");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Use).with_item("memo").with_target("desk")));
+    }
+
+    #[test]
+    fn a_target_that_names_nothing_is_kept_when_the_rules_find_nothing_either() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"inspect","target":"ghost"}"#]);
+        let got = interpret(&llm, &test_world(), "おばけを調べる");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Inspect).with_target("ghost")));
+    }
+
+    #[test]
     fn interpretation_command_accessor() {
         let c = Command::new(Action::Look);
         assert_eq!(Interpretation::Llm(c.clone()).command(), &c);
@@ -472,6 +547,49 @@ mod tests {
             println!("{input} => {interpretation:?} -> {events:?}");
             if !events.iter().any(expected) {
                 failures.push(input);
+            }
+        }
+        assert!(failures.is_empty(), "misread: {failures:?}");
+    }
+
+    /// 古書店 of a stealth seed: a bookshelf, an umbrella stand holding a
+    /// coin and a floppy disk on the floor.
+    fn bookshop() -> GameWorld {
+        use crate::game::model::FeatureKind;
+        let mut rooms = corridor(&["古書店", "裏門"]);
+        let mut shelf = feature("bookshelf", "本棚", FeatureKind::Scenery);
+        shelf.aliases = vec!["ほんだな".into()];
+        rooms[0].features.push(shelf);
+        let mut stand = container("umbrellastand", "傘立て", &["coin"], None);
+        stand.aliases = vec!["かさたて".into()];
+        rooms[0].features.push(stand);
+        rooms[0].items.push("floppy".into());
+        let mut floppy = item("floppy", "フロッピーディスク");
+        floppy.aliases = vec!["ふろっぴー".into(), "フロッピー".into()];
+        world(rooms, vec![floppy, item("coin", "百円玉")], 10)
+    }
+
+    #[test]
+    #[ignore = "requires macOS 27 fm with the license agreed"]
+    fn live_fm_takes_and_inspects_what_was_named() {
+        use crate::game::engine::{apply, GameEvent};
+        use crate::llm::fm::FmClient;
+        type Expect = fn(&GameEvent) -> bool;
+        let llm = FmClient::system();
+        let taken: Expect = |e| matches!(e, GameEvent::Taken { item } if item == "floppy");
+        let opened: Expect = |e| matches!(e, GameEvent::Opened { feature, .. } if feature == "umbrellastand");
+        let cases: [(&str, Expect); 4] =
+            [("フロッピーを取る", taken), ("フロッピーディスクを拾う", taken), ("傘立てを調べる", opened), ("傘立てを開ける", opened)];
+        let mut failures = Vec::new();
+        for _ in 0..3 {
+            for (input, expected) in cases {
+                let mut w = bookshop();
+                let interpretation = interpret(&llm, &w, input);
+                let events = apply(&mut w, interpretation.command()).events;
+                println!("{input} => {interpretation:?} -> {events:?}");
+                if !events.iter().any(expected) {
+                    failures.push(input);
+                }
             }
         }
         assert!(failures.is_empty(), "misread: {failures:?}");

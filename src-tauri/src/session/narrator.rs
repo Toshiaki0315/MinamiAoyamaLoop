@@ -85,7 +85,26 @@ pub fn turn_rules(world: &GameWorld, events: &[GameEvent]) -> TurnRules {
     if events.iter().any(|e| matches!(e, GameEvent::Escaped { .. })) {
         forbidden.extend(LOOP_GOES_ON_PHRASES.iter().map(|p| p.to_string()));
     }
+    if is_still_handling(events) {
+        forbidden.extend(ITEM_TURNS_UP_PHRASES.iter().map(|p| p.to_string()));
+    }
     TurnRules { required, forbidden }
+}
+
+/// Things falling out or turning up, which only an opened container may
+/// show (an item lying on the floor stays 「落ちている」, so that is allowed).
+const ITEM_TURNS_UP_PHRASES: &[&str] =
+    &["落ちた", "落ちてき", "転がり出", "転がりで", "出てき", "出てく", "現れ", "こぼれ"];
+
+/// A turn where the player handled something but nothing came out of it.
+/// Moving and looking are left to the room description rules, and a death
+/// (a trap, a watcher) or an escape may well have something drop or appear.
+fn is_still_handling(events: &[GameEvent]) -> bool {
+    let reveals = |e: &GameEvent| matches!(e, GameEvent::Opened { revealed, .. } if !revealed.is_empty());
+    let exempt = |e: &GameEvent| {
+        matches!(e, GameEvent::Looked | GameEvent::Moved { .. } | GameEvent::Died { .. } | GameEvent::Escaped { .. })
+    };
+    !events.is_empty() && !events.iter().any(|e| reveals(e) || exempt(e))
 }
 
 /// Interactions (and objects coming to life by themselves) that must not
@@ -371,6 +390,23 @@ mod tests {
         let rules = turn_rules(&w, &[GameEvent::Opened { feature: "desk".into(), with: None, revealed: vec!["key".into()] }]);
         assert!(is_acceptable_turn("机の引き出しから、鍵が出てきた。", &rules));
         assert!(!is_acceptable_turn("机の引き出しが開いた。", &rules));
+    }
+
+    #[test]
+    fn acceptable_turn_rejects_items_turning_up_when_nothing_was_revealed() {
+        // Seen with the real fm: TAKE 本棚 → 「本棚の奥からフロッピーが落ちた。」
+        let w = test_world();
+        let rules = turn_rules(&w, &[GameEvent::CannotTake { feature: "desk".into() }]);
+        assert!(is_acceptable_turn("机は重くて持ち上がらない。", &rules));
+        assert!(!is_acceptable_turn("机の奥から鍵が落ちた。", &rules));
+        assert!(!is_acceptable_turn("机を揺らすと鍵が転がり出た。", &rules));
+        assert!(!is_acceptable_turn("机の隙間から鍵が出てきた。", &rules));
+        assert!(!is_acceptable_turn("机の陰に鍵が現れた。", &rules));
+        let rules = turn_rules(&w, &[GameEvent::InspectedFeature { feature: "desk".into() }]);
+        assert!(!is_acceptable_turn("机を調べると、鍵が落ちてきた。", &rules));
+        // A trap may drop something on the player.
+        let rules = turn_rules(&w, &[GameEvent::Died { cause: "x".into() }]);
+        assert!(is_acceptable_turn("天井から鉄骨が落ちてきた。", &rules));
     }
 
     #[test]

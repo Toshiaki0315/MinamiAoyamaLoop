@@ -263,6 +263,11 @@ fn detect_verb(text: &str) -> Verb {
     Verb::None
 }
 
+/// Ids of the items and features the input names, in the order they appear.
+pub fn mentioned_ids(input: &str, world: &GameWorld) -> Vec<String> {
+    find_entities(&normalize(input), input, world).into_iter().map(|m| m.id).collect()
+}
+
 /// Finds every item/feature name mentioned in `text`, preferring longer
 /// names when matches overlap, ordered by position.
 fn find_entities(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatch> {
@@ -405,6 +410,14 @@ mod tests {
             Command::new(Action::Use).with_item("brasskey").with_target("door")
         );
         assert_eq!(p("PRESS BUTTON"), Command::new(Action::Use).with_target("redbutton"));
+    }
+
+    #[test]
+    fn mentioned_ids_lists_what_the_input_names() {
+        let w = sample_world();
+        assert_eq!(mentioned_ids("かぎをつくえに使う", &w), vec!["brasskey".to_string(), "desk".to_string()]);
+        assert_eq!(mentioned_ids("USE KEY ON DOOR", &w), vec!["brasskey".to_string(), "door".to_string()]);
+        assert!(mentioned_ids("それを拾う", &w).is_empty());
     }
 
     #[test]
