@@ -16,19 +16,22 @@ pub enum Action {
     Use,
     /// Enter a number into a keypad or dial.
     Enter,
+    /// Shut a container that stands open (stealth seeds punish leaving it).
+    Close,
     Inventory,
     Help,
     Unknown,
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 10] = [
         Action::Move,
         Action::Look,
         Action::Inspect,
         Action::Take,
         Action::Use,
         Action::Enter,
+        Action::Close,
         Action::Inventory,
         Action::Help,
         Action::Unknown,
@@ -42,6 +45,7 @@ impl Action {
             Action::Take => "take",
             Action::Use => "use",
             Action::Enter => "enter",
+            Action::Close => "close",
             Action::Inventory => "inventory",
             Action::Help => "help",
             Action::Unknown => "unknown",
@@ -105,7 +109,7 @@ pub fn intent_schema() -> Value {
             "action": {
                 "type": "string",
                 "enum": Action::ALL.map(Action::as_str),
-                "description": "move=移動, look=周囲を見る, inspect=調べる/開ける, take=取る, use=使う/押す/渡す/組み合わせる, enter=番号を入力する, inventory=持ち物, help=ヘルプ, unknown=解釈不能"
+                "description": "move=移動, look=周囲を見る, inspect=調べる/開ける, take=取る, use=使う/押す/渡す/組み合わせる, enter=番号を入力する, close=閉める/閉じる, inventory=持ち物, help=ヘルプ, unknown=解釈不能"
             },
             "target": {
                 "type": "string",
@@ -183,6 +187,7 @@ const USE_WORDS: &[&str] = &[
 const TAKE_WORDS: &[&str] = &[
     "とる", "取る", "拾う", "ひろう", "てにいれる", "手に入れる", "もらう", "take", "get", "pick",
 ];
+const CLOSE_WORDS: &[&str] = &["閉め", "しめる", "しめて", "閉じ", "とじる", "とじて", "close", "shut"];
 const INSPECT_WORDS: &[&str] = &[
     "しらべ", "調べ", "みる", "見る", "のぞ", "覗", "あける", "開ける", "ひらく", "開く",
     "inspect", "examine", "check", "open",
@@ -190,6 +195,7 @@ const INSPECT_WORDS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verb {
+    Close,
     Use,
     Take,
     Inspect,
@@ -242,6 +248,9 @@ fn parse_direction(text: &str) -> Option<Direction> {
 }
 
 fn detect_verb(text: &str) -> Verb {
+    if contains_any(text, CLOSE_WORDS) {
+        return Verb::Close;
+    }
     if contains_any(text, USE_WORDS) {
         return Verb::Use;
     }
@@ -283,7 +292,7 @@ fn find_entities(text: &str, input: &str, world: &GameWorld) -> Vec<EntityMatch>
 const ENGLISH_STOP_WORDS: &[&str] = &[
     "the", "use", "take", "get", "pick", "open", "look", "examine", "check", "push", "press",
     "touch", "with", "into", "onto", "from", "inspect", "move", "walk", "north", "east", "south", "west",
-    "give", "feed", "combine", "enter", "type", "dial",
+    "give", "feed", "combine", "enter", "type", "dial", "close", "shut",
 ];
 
 /// Shortest English word that may stand for part of an id ("key" → "brasskey").
@@ -344,6 +353,7 @@ fn use_command(entities: &[EntityMatch]) -> Command {
 fn build_command(verb: Verb, entities: &[EntityMatch], mentions_surroundings: bool) -> Command {
     let first = entities.first().map(|e| e.id.clone());
     match verb {
+        Verb::Close => Command { target: first_of(entities, EntityKind::Feature).or(first), ..Command::new(Action::Close) },
         Verb::Use => use_command(entities),
         Verb::Take => Command { target: first, ..Command::new(Action::Take) },
         Verb::Inspect | Verb::None if first.is_some() => {
@@ -573,6 +583,26 @@ mod tests {
             parse_rule_based("COMBINE BATTERY WITH DEADLIGHT", &w),
             Command::new(Action::Use).with_item("battery").with_target("deadlight")
         );
+    }
+
+    #[test]
+    fn closing_things_in_japanese_and_english() {
+        let w = sample_world();
+        let close = |target: &str| Command::new(Action::Close).with_target(target);
+        assert_eq!(parse_rule_based("机を閉める", &w), close("desk"));
+        assert_eq!(parse_rule_based("つくえを しめる", &w), close("desk"));
+        assert_eq!(parse_rule_based("机を閉じる", &w), close("desk"));
+        assert_eq!(parse_rule_based("机をしめて", &w), close("desk"));
+        assert_eq!(parse_rule_based("CLOSE DESK", &w), close("desk"));
+        assert_eq!(parse_rule_based("SHUT THE DESK", &w), close("desk"));
+        assert_eq!(parse_rule_based("閉める", &w), Command::new(Action::Close));
+        assert_eq!(parse_rule_based("CLOSE", &w), Command::new(Action::Close));
+    }
+
+    #[test]
+    fn schema_explains_close() {
+        let description = intent_schema()["properties"]["action"]["description"].as_str().unwrap().to_string();
+        assert!(description.contains("close=閉める"), "{description}");
     }
 
     #[test]

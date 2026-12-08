@@ -33,6 +33,16 @@ pub enum GameEvent {
     WrongCode { feature: FeatureId, code: String },
     /// There is nothing here to type a number into.
     NoCodeLock,
+    /// The container was shut again.
+    Closed { feature: FeatureId },
+    /// It is not standing open.
+    AlreadyClosed { feature: FeatureId },
+    /// Only containers open and close.
+    CannotClose { feature: FeatureId },
+    /// Nothing stands open here.
+    NothingToClose,
+    /// Leaving `feature` open gave the player away to `watcher`.
+    Spotted { feature: FeatureId, watcher: String },
     /// A one-off interruption that cost extra turns.
     Ambushed { threat: String, text: String },
     OutOfTurns,
@@ -63,6 +73,7 @@ pub fn apply(world: &mut GameWorld, command: &Command) -> TurnResult {
         Action::Take => do_take(world, command.target.as_deref()),
         Action::Use => do_use(world, command.item.as_deref(), command.target.as_deref()),
         Action::Enter => do_enter(world, command.code.as_deref(), command.target.as_deref()),
+        Action::Close => do_close(world, command.target.as_deref()),
     };
     if result.consumed_turn {
         spend_turn(world, &mut result.events);
@@ -134,6 +145,9 @@ fn do_move(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
     if let Some(feature) = guard_blocking(world.current_room(), direction) {
         return free(GameEvent::Blocked { feature, direction });
     }
+    if let Some(spotted) = spotted_leaving(world) {
+        return spotted;
+    }
     world.player.location = to;
     let mut result = spent(GameEvent::Moved { direction, to });
     result.events.extend(spring_ambush(world, to));
@@ -145,6 +159,24 @@ fn guard_blocking(room: &Room, direction: Direction) -> Option<FeatureId> {
         .iter()
         .find(|f| matches!(&f.kind, FeatureKind::Guard { direction: d, cleared: false, .. } if *d == direction))
         .map(|f| f.id.clone())
+}
+
+/// Under the stealth rule, walking out with something standing open here
+/// ends the run on the spot.
+fn spotted_leaving(world: &GameWorld) -> Option<TurnResult> {
+    let stealth = world.stealth.as_ref()?;
+    let feature = world.current_room().features.iter().find(|f| is_ajar(f))?;
+    Some(TurnResult {
+        events: vec![
+            GameEvent::Spotted { feature: feature.id.clone(), watcher: stealth.watcher.clone() },
+            GameEvent::Died { cause: stealth.cause.clone() },
+        ],
+        consumed_turn: true,
+    })
+}
+
+fn is_ajar(feature: &Feature) -> bool {
+    matches!(feature.kind, FeatureKind::Container { ajar: true, .. })
 }
 
 /// Triggers the ambush the first time the player walks into its room.
@@ -193,12 +225,38 @@ fn open_container(world: &mut GameWorld, index: usize, with: Option<ItemId>) -> 
     let feature = &mut room.features[index];
     let id = feature.id.clone();
     let mut revealed = Vec::new();
-    if let FeatureKind::Container { contents, opened, .. } = &mut feature.kind {
+    if let FeatureKind::Container { contents, opened, ajar, .. } = &mut feature.kind {
         *opened = true;
+        *ajar = true;
         revealed = std::mem::take(contents);
     }
     room.items.extend(revealed.iter().cloned());
     GameEvent::Opened { feature: id, with, revealed }
+}
+
+fn do_close(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
+    let index = match close_target(world, target) {
+        Ok(index) => index,
+        Err(result) => return result,
+    };
+    let feature = &mut world.current_room_mut().features[index];
+    let id = feature.id.clone();
+    match &mut feature.kind {
+        FeatureKind::Container { ajar: ajar @ true, .. } => {
+            *ajar = false;
+            spent(GameEvent::Closed { feature: id })
+        }
+        FeatureKind::Container { .. } => free(GameEvent::AlreadyClosed { feature: id }),
+        _ => free(GameEvent::CannotClose { feature: id }),
+    }
+}
+
+/// The feature named by `target`, or whatever stands open here.
+fn close_target(world: &GameWorld, target: Option<&str>) -> Result<usize, TurnResult> {
+    let Some(query) = target else {
+        return world.current_room().features.iter().position(is_ajar).ok_or_else(|| free(GameEvent::NothingToClose));
+    };
+    feature_here(world, query).ok_or_else(|| not_found(target))
 }
 
 fn do_take(world: &mut GameWorld, target: Option<&str>) -> TurnResult {
@@ -804,6 +862,136 @@ mod tests {
         assert_eq!(run(&mut w, cmd(Action::Inspect).with_target("safe")).events, vec![GameEvent::Locked { feature: "safe".into() }]);
         let r = run(&mut w, cmd(Action::Use).with_item("coin").with_target("safe"));
         assert_eq!(r.events, vec![GameEvent::NothingHappened { item: Some("coin".into()), target: Some("safe".into()) }]);
+    }
+
+    fn stealthy(mut w: GameWorld) -> GameWorld {
+        w.stealth = Some(Stealth { watcher: "巡回中の警備員".into(), cause: "警報が鳴り、警備員に取り押さえられた。".into() });
+        w
+    }
+
+    fn is_ajar(w: &GameWorld, room: RoomId, id: &str) -> bool {
+        let feature = w.rooms[room].features.iter().find(|f| f.id == id).unwrap();
+        matches!(feature.kind, FeatureKind::Container { ajar: true, .. })
+    }
+
+    #[test]
+    fn opened_containers_stand_open_until_closed() {
+        let mut w = test_world();
+        assert!(!is_ajar(&w, 0, "desk"));
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        assert!(is_ajar(&w, 0, "desk"));
+        let r = run(&mut w, cmd(Action::Close).with_target("机"));
+        assert_eq!(r.events, vec![GameEvent::Closed { feature: "desk".into() }]);
+        assert!(r.consumed_turn);
+        assert!(!is_ajar(&w, 0, "desk"));
+        assert!(w.rooms[0].items.contains(&"memo".to_string()), "what came out stays out");
+        let r = run(&mut w, cmd(Action::Close).with_target("desk"));
+        assert_eq!(r.events, vec![GameEvent::AlreadyClosed { feature: "desk".into() }]);
+        assert!(!r.consumed_turn);
+    }
+
+    #[test]
+    fn every_way_of_opening_leaves_the_container_open() {
+        let mut w = holding(puzzle_world(), &[]);
+        run(&mut w, cmd(Action::Enter).with_code("2985"));
+        assert!(is_ajar(&w, 0, "safe"));
+        let mut w = holding(test_world(), &["memo"]);
+        run(&mut w, cmd(Action::Use).with_item("memo").with_target("safe"));
+        assert!(is_ajar(&w, 0, "safe"));
+    }
+
+    #[test]
+    fn a_closed_container_stays_shut_when_inspected_again() {
+        let mut w = test_world();
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        run(&mut w, cmd(Action::Close).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        assert_eq!(r.events, vec![GameEvent::AlreadyOpened { feature: "desk".into() }]);
+        assert!(!is_ajar(&w, 0, "desk"));
+    }
+
+    #[test]
+    fn only_open_containers_can_be_closed() {
+        let mut w = test_world();
+        let free_event = |w: &mut GameWorld, target: &str, expected: GameEvent| {
+            let r = run(w, cmd(Action::Close).with_target(target));
+            assert_eq!(r.events, vec![expected]);
+            assert!(!r.consumed_turn, "{target}");
+        };
+        free_event(&mut w, "lamp", GameEvent::CannotClose { feature: "lamp".into() });
+        free_event(&mut w, "button", GameEvent::CannotClose { feature: "button".into() });
+        free_event(&mut w, "safe", GameEvent::AlreadyClosed { feature: "safe".into() });
+        free_event(&mut w, "ユニコーン", GameEvent::NotFound { target: Some("ユニコーン".into()) });
+        assert_eq!(w.status, GameStatus::Playing, "closing a trap does not touch it");
+    }
+
+    #[test]
+    fn close_without_a_target_shuts_whatever_stands_open_here() {
+        let mut w = test_world();
+        let r = run(&mut w, cmd(Action::Close));
+        assert_eq!(r.events, vec![GameEvent::NothingToClose]);
+        assert!(!r.consumed_turn);
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Close));
+        assert_eq!(r.events, vec![GameEvent::Closed { feature: "desk".into() }]);
+    }
+
+    #[test]
+    fn leaving_something_open_is_harmless_without_the_stealth_rule() {
+        let mut w = test_world();
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Moved { direction: Direction::East, to: 1 }]);
+    }
+
+    #[test]
+    fn stealth_leaving_an_open_container_behind_is_fatal() {
+        let mut w = stealthy(test_world());
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(
+            r.events,
+            vec![
+                GameEvent::Spotted { feature: "desk".into(), watcher: "巡回中の警備員".into() },
+                GameEvent::Died { cause: "警報が鳴り、警備員に取り押さえられた。".into() },
+            ]
+        );
+        assert!(r.consumed_turn);
+        assert_eq!(w.player.location, 0);
+        assert_eq!(w.status, GameStatus::Dead { cause: "警報が鳴り、警備員に取り押さえられた。".into() });
+    }
+
+    #[test]
+    fn stealth_closing_before_leaving_is_safe() {
+        let mut w = stealthy(test_world());
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        run(&mut w, cmd(Action::Close).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Moved { direction: Direction::East, to: 1 }]);
+        assert_eq!(w.status, GameStatus::Playing);
+    }
+
+    #[test]
+    fn stealth_walls_and_guards_come_before_the_alert() {
+        let mut w = stealthy(test_world());
+        run(&mut w, cmd(Action::Inspect).with_target("desk"));
+        let r = run(&mut w, cmd(Action::Move).with_target("north"));
+        assert_eq!(r.events, vec![GameEvent::NoExit { direction: Some(Direction::North) }]);
+        let mut w = stealthy(puzzle_world());
+        run(&mut w, cmd(Action::Enter).with_code("2985"));
+        let r = run(&mut w, cmd(Action::Move).with_target("east"));
+        assert_eq!(r.events, vec![GameEvent::Blocked { feature: "dog".into(), direction: Direction::East }]);
+        assert_eq!(w.status, GameStatus::Playing);
+    }
+
+    #[test]
+    fn stealth_escaping_with_something_open_is_fine() {
+        let mut w = holding(stealthy(test_world()), &["key"]);
+        w.rooms[1].features.push(container("box", "箱", &[], None));
+        w.player.location = 1;
+        run(&mut w, cmd(Action::Inspect).with_target("box"));
+        let r = run(&mut w, cmd(Action::Use).with_item("key").with_target("door"));
+        assert_eq!(r.events, vec![GameEvent::Escaped { feature: "door".into() }]);
     }
 
     /// Random commands on generated worlds never panic and keep invariants.
