@@ -115,10 +115,13 @@ const SINGLE_OBJECT_ACTIONS: &[Action] = &[Action::Take, Action::Inspect, Action
 
 /// Whether the LLM's target is something real that the player asked about.
 /// fm sometimes answers with an English word that is no id at all
-/// (「傘立てを調べる」 → umbrella) or swaps in another candidate
-/// (「フロッピーを取る」 → 本棚). Moves are checked separately.
+/// (「傘立てを調べる」 → umbrella), swaps in another candidate
+/// (「フロッピーを取る」 → 本棚) or drops the object altogether
+/// (「机を調べる」 → look). Moves are checked separately.
 fn is_grounded(command: &Command, world: &GameWorld, input: &str) -> bool {
-    let Some(target) = command.target.as_deref() else { return true };
+    let Some(target) = command.target.as_deref() else {
+        return !drops_a_named_object(command, world, input);
+    };
     if command.action == Action::Move {
         return true;
     }
@@ -128,6 +131,13 @@ fn is_grounded(command: &Command, world: &GameWorld, input: &str) -> bool {
     }
     let mentioned = mentioned_ids(input, world);
     mentioned.is_empty() || mentioned.contains(&id)
+}
+
+/// A look, or a single-object action, with no target although the input
+/// names something.
+fn drops_a_named_object(command: &Command, world: &GameWorld, input: &str) -> bool {
+    let about_an_object = command.action == Action::Look || SINGLE_OBJECT_ACTIONS.contains(&command.action);
+    about_an_object && !mentioned_ids(input, world).is_empty()
 }
 
 /// The id `name` stands for: a direction, a feature here, or an item.
@@ -147,13 +157,17 @@ fn is_move_without_direction(command: &Command) -> bool {
 }
 
 /// Corrects common quirks in the LLM's structured output using the world
-/// state: placeholder values, stray `item`s, and "put X into Y" read as take.
+/// state: placeholder values, stray `item`s, "put X into Y" read as take, and
+/// a look at one object (an inspection).
 pub fn sanitize(command: Command, world: &GameWorld) -> Command {
     let target = command.target.filter(|t| !is_placeholder(t));
     let item = command.item.filter(|i| !is_placeholder(i));
     match command.action {
         Action::Use => sanitize_use(item, target, world),
         Action::Take => sanitize_take(item, target, world),
+        Action::Look if target.as_deref().is_some_and(|t| Direction::parse(t).is_none()) => {
+            Command { target, ..Command::new(Action::Inspect) }
+        }
         action => Command { action, target, item: None, code: command.code },
     }
 }
@@ -351,6 +365,35 @@ mod tests {
         let llm = MockLlmClient::with_responses([r#"{"action":"inspect","target":"table"}"#]);
         let got = interpret(&llm, &test_world(), "机を調べる");
         assert_eq!(got, Interpretation::Fallback(Command::new(Action::Inspect).with_target("desk")));
+    }
+
+    #[test]
+    fn an_object_the_llm_dropped_is_read_from_the_input() {
+        // Seen with the real fm: 「机を調べる」 → {"action":"look"}.
+        let llm = MockLlmClient::with_responses([r#"{"action":"look"}"#]);
+        let got = interpret(&llm, &test_world(), "机を調べる");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Inspect).with_target("desk")));
+        let llm = MockLlmClient::with_responses([r#"{"action":"take"}"#]);
+        let got = interpret(&llm, &test_world(), "写真を取る");
+        assert_eq!(got, Interpretation::Fallback(Command::new(Action::Take).with_target("photo")));
+    }
+
+    #[test]
+    fn a_look_at_something_is_an_inspection() {
+        // Seen with the real fm: 「傘立てを調べる」 → {"action":"look","target":"umbrellastand"}.
+        let w = lobby();
+        assert_eq!(sanitize(cmd(Action::Look).with_target("mailbox"), &w), cmd(Action::Inspect).with_target("mailbox"));
+        assert_eq!(sanitize(cmd(Action::Look).with_target("north"), &w), cmd(Action::Look).with_target("north"));
+        let llm = MockLlmClient::with_responses([r#"{"action":"look","target":"desk"}"#]);
+        let got = interpret(&llm, &test_world(), "机を調べる");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Inspect).with_target("desk")));
+    }
+
+    #[test]
+    fn looking_around_stays_a_look() {
+        let llm = MockLlmClient::with_responses([r#"{"action":"look"}"#]);
+        let got = interpret(&llm, &test_world(), "周りを見る");
+        assert_eq!(got, Interpretation::Llm(Command::new(Action::Look)));
     }
 
     #[test]
@@ -552,8 +595,8 @@ mod tests {
         assert!(failures.is_empty(), "misread: {failures:?}");
     }
 
-    /// 古書店 of a stealth seed: a bookshelf, an umbrella stand holding a
-    /// coin and a floppy disk on the floor.
+    /// 古書店 seen in the app: a bookshelf, an umbrella stand holding a coin,
+    /// a desk holding a sausage and a floppy disk on the floor.
     fn bookshop() -> GameWorld {
         use crate::game::model::FeatureKind;
         let mut rooms = corridor(&["古書店", "裏門"]);
@@ -563,10 +606,11 @@ mod tests {
         let mut stand = container("umbrellastand", "傘立て", &["coin"], None);
         stand.aliases = vec!["かさたて".into()];
         rooms[0].features.push(stand);
+        rooms[0].features.push(container("desk", "机", &["sausage"], None));
         rooms[0].items.push("floppy".into());
         let mut floppy = item("floppy", "フロッピーディスク");
         floppy.aliases = vec!["ふろっぴー".into(), "フロッピー".into()];
-        world(rooms, vec![floppy, item("coin", "百円玉")], 10)
+        world(rooms, vec![floppy, item("coin", "百円玉"), item("sausage", "魚肉ソーセージ")], 10)
     }
 
     #[test]
@@ -578,8 +622,15 @@ mod tests {
         let llm = FmClient::system();
         let taken: Expect = |e| matches!(e, GameEvent::Taken { item } if item == "floppy");
         let opened: Expect = |e| matches!(e, GameEvent::Opened { feature, .. } if feature == "umbrellastand");
-        let cases: [(&str, Expect); 4] =
-            [("フロッピーを取る", taken), ("フロッピーディスクを拾う", taken), ("傘立てを調べる", opened), ("傘立てを開ける", opened)];
+        let desk: Expect = |e| matches!(e, GameEvent::Opened { feature, .. } if feature == "desk");
+        let cases: [(&str, Expect); 6] = [
+            ("フロッピーを取る", taken),
+            ("フロッピーディスクを拾う", taken),
+            ("傘立てを調べる", opened),
+            ("傘立てを開ける", opened),
+            ("机を調べる", desk),
+            ("机を開ける", desk),
+        ];
         let mut failures = Vec::new();
         for _ in 0..3 {
             for (input, expected) in cases {

@@ -157,9 +157,9 @@ fn event_lines(world: &GameWorld, event: &GameEvent) -> Vec<String> {
         }
         GameEvent::AlreadyHeld { item } => format!("{}はもう持っている。", world.item_name(item)),
         GameEvent::CannotTake { feature } => format!("{}は持ち運べない。", feature_name(world, feature)),
-        GameEvent::NotFound { target: Some(t) } => format!("ここに「{t}」は見当たらない。"),
+        GameEvent::NotFound { target: Some(t) } => format!("ここに「{}」は見当たらない。", typed_name(world, t)),
         GameEvent::NotFound { target: None } => "何を対象にするのか分からない。".to_string(),
-        GameEvent::NotHeld { item } => format!("「{item}」は持っていない。"),
+        GameEvent::NotHeld { item } => format!("「{}」は持っていない。", typed_name(world, item)),
         GameEvent::NothingHappened { item, target } => nothing_line(world, item, target),
         GameEvent::Escaped { feature } => format!(
             "{}が開き、朝の光が差し込んだ。ついにループから抜け出した。",
@@ -291,6 +291,16 @@ pub fn command_echo(world: &GameWorld, command: &Command) -> String {
 
 /// The world's name for an id or name; unknown values as typed, upper-cased.
 fn display_name(world: &GameWorld, value: &str) -> String {
+    known_name(world, value).unwrap_or_else(|| value.to_uppercase())
+}
+
+/// The world's name for an id or name; unknown values as typed.
+fn typed_name(world: &GameWorld, value: &str) -> String {
+    known_name(world, value).unwrap_or_else(|| value.to_string())
+}
+
+/// The Japanese name of the feature or item `value` stands for.
+fn known_name(world: &GameWorld, value: &str) -> Option<String> {
     let feature = world
         .rooms
         .iter()
@@ -298,7 +308,7 @@ fn display_name(world: &GameWorld, value: &str) -> String {
         .find(|f| names_match(value, &f.id, &f.name, &f.aliases))
         .map(|f| f.name.clone());
     let item = || world.items.values().find(|i| names_match(value, &i.id, &i.name, &i.aliases)).map(|i| i.name.clone());
-    feature.or_else(item).unwrap_or_else(|| value.to_uppercase())
+    feature.or_else(item)
 }
 
 /// Model answer: the optimal plan as numbered Japanese commands, with names
@@ -352,6 +362,17 @@ mod tests {
         rooms[0].items.push("photo".into());
         rooms[1].features.push(exit("key"));
         world(rooms, vec![item("key", "鍵"), item("memo", "メモ"), item("photo", "写真")], 10)
+    }
+
+    #[test]
+    fn missing_things_are_named_in_japanese_when_the_world_knows_them() {
+        // Seen in the app: 「ソーセージを取る」 with the sausage still in a shut desk.
+        let w = test_world();
+        let line = |e: GameEvent| fact_lines(&w, &[e])[0].clone();
+        assert_eq!(line(GameEvent::NotFound { target: Some("memo".into()) }), "ここに「メモ」は見当たらない。");
+        assert_eq!(line(GameEvent::NotFound { target: Some("象".into()) }), "ここに「象」は見当たらない。");
+        assert_eq!(line(GameEvent::NotHeld { item: "key".into() }), "「鍵」は持っていない。");
+        assert_eq!(line(GameEvent::NotHeld { item: "umbrella".into() }), "「umbrella」は持っていない。");
     }
 
     #[test]
